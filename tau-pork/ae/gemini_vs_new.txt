@@ -1,0 +1,39 @@
+our=gemini  enemies=new  novice=False  rounds=30  seed=base=0
+Round 1
+Round 2
+Round 3
+Round 4
+Round 5
+Round 6
+Round 7
+Round 8
+Round 9
+Round 10
+Round 11
+Round 12
+Round 13
+Round 14
+Round 15
+Round 16
+Round 17
+Round 18
+Round 19
+Round 20
+Round 21
+Round 22
+Round 23
+Round 24
+Round 25
+Round 26
+Round 27
+Round 28
+Round 29
+Round 30
+
+=== results over 30 rounds ===
+our agent (gemini):  total=  6522.0  mean/ep=  217.4  score=0.217
+enemies   (   new):  mean=  6648.4  best= 8500.0  worst= 5941.5  mean_score=0.222
+
+NOTE: our_total vs enemy_mean is NOT a clean A/B because slot 0 has
+      positional bias. For a real comparison, rerun with --our flipped
+      and the SAME --enemies and --seed; compare our_total across runs.

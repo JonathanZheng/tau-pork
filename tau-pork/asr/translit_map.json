@@ -1,0 +1,223 @@
+{
+  "chinese": {
+    "CYPER": {
+      "target": "CYPHER",
+      "count": 2,
+      "gt_uses": 0,
+      "alts": [
+        [
+          "CYF",
+          1
+        ]
+      ]
+    },
+    "Syanite": {
+      "target": "Cyanite",
+      "count": 2,
+      "gt_uses": 0,
+      "alts": []
+    }
+  },
+  "tamil": {
+    "சயானைட்": {
+      "target": "Cyanite",
+      "count": 3,
+      "gt_uses": 0,
+      "alts": [
+        [
+          "ஃபயானைட்",
+          1
+        ],
+        [
+          "சயானைட்டி",
+          1
+        ],
+        [
+          "சயனைட்",
+          1
+        ],
+        [
+          "சயனைட்டு",
+          1
+        ]
+      ]
+    },
+    "கால்ஃபீல்ட்ஸ்": {
+      "target": "Caulfield's",
+      "count": 2,
+      "gt_uses": 0,
+      "alts": []
+    },
+    "ரென்வா மீடியா": {
+      "target": "Renhwa Media",
+      "count": 2,
+      "gt_uses": 0,
+      "alts": [
+        [
+          "ரேன்வா மீடியா",
+          1
+        ]
+      ]
+    },
+    "ஞாரி": {
+      "target": "Nyari",
+      "count": 2,
+      "gt_uses": 0,
+      "alts": []
+    }
+  },
+  "malay": {
+    "Halix Tower": {
+      "target": "Helix Tower",
+      "count": 2,
+      "gt_uses": 0,
+      "alts": []
+    },
+    "Tech": {
+      "target": "TEC",
+      "count": 6,
+      "gt_uses": 0,
+      "alts": [
+        [
+          "Teg",
+          2
+        ],
+        [
+          "Disi",
+          1
+        ],
+        [
+          "Taksi i",
+          1
+        ],
+        [
+          "Takki",
+          1
+        ]
+      ]
+    },
+    "Renhua": {
+      "target": "Renhwa",
+      "count": 7,
+      "gt_uses": 0,
+      "alts": [
+        [
+          "Rainhwa",
+          1
+        ],
+        [
+          "Renhua terlibat",
+          1
+        ]
+      ]
+    },
+    "Renhua Media": {
+      "target": "Renhwa Media",
+      "count": 5,
+      "gt_uses": 0,
+      "alts": [
+        [
+          "radio media ada",
+          1
+        ]
+      ]
+    },
+    "glim": {
+      "target": "Gleam",
+      "count": 2,
+      "gt_uses": 0,
+      "alts": [
+        [
+          "glimp",
+          1
+        ]
+      ]
+    },
+    "Zonon": {
+      "target": "Zonnon",
+      "count": 3,
+      "gt_uses": 0,
+      "alts": [
+        [
+          "Zoneon",
+          1
+        ],
+        [
+          "Zononon",
+          1
+        ]
+      ]
+    },
+    "Tavernport": {
+      "target": "Tavenport",
+      "count": 3,
+      "gt_uses": 0,
+      "alts": [
+        [
+          "Conclave Point",
+          1
+        ]
+      ]
+    },
+    "Takeshi Oyalaran": {
+      "target": "Takeshi Oyelaran",
+      "count": 2,
+      "gt_uses": 0,
+      "alts": []
+    },
+    "Echo Light": {
+      "target": "Acolyte",
+      "count": 2,
+      "gt_uses": 0,
+      "alts": []
+    },
+    "Shapsea": {
+      "target": "Sharpsea",
+      "count": 2,
+      "gt_uses": 0,
+      "alts": [
+        [
+          "Syapsi",
+          1
+        ],
+        [
+          "Syempre",
+          1
+        ]
+      ]
+    },
+    "Cape Verde": {
+      "target": "Cape Tidak",
+      "count": 3,
+      "gt_uses": 0,
+      "alts": []
+    },
+    "Sim Jahong": {
+      "target": "Sim Jiahong",
+      "count": 3,
+      "gt_uses": 0,
+      "alts": [
+        [
+          "Sim Jahong i",
+          1
+        ],
+        [
+          "simjahong",
+          1
+        ]
+      ]
+    },
+    "somatik": {
+      "target": "Somatic",
+      "count": 2,
+      "gt_uses": 0,
+      "alts": []
+    },
+    "Pelot": {
+      "target": "payload",
+      "count": 2,
+      "gt_uses": 0,
+      "alts": []
+    }
+  }
+}

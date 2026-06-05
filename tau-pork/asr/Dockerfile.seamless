@@ -1,0 +1,36 @@
+FROM nvcr.io/nvidia/pytorch:25.11-py3
+
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONUNBUFFERED=1
+ENV HF_HOME=/workspace/.cache/huggingface
+
+# CUDA compat (harmless on sm_75 hosts with native drivers).
+ENV LD_LIBRARY_PATH=/usr/local/cuda/compat/lib:/usr/local/cuda/lib64:$LD_LIBRARY_PATH
+
+WORKDIR /workspace
+
+RUN pip install -U pip
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+RUN pip uninstall -y flash-attn || true
+
+# Prefetch models while we still have network (HF_HUB_OFFLINE not yet set).
+RUN python -c "\
+from transformers import AutoProcessor, SeamlessM4TForSpeechToText, \
+    WhisperProcessor, WhisperForConditionalGeneration; \
+AutoProcessor.from_pretrained('facebook/hf-seamless-m4t-medium'); \
+SeamlessM4TForSpeechToText.from_pretrained('facebook/hf-seamless-m4t-medium'); \
+WhisperProcessor.from_pretrained('openai/whisper-tiny'); \
+WhisperForConditionalGeneration.from_pretrained('openai/whisper-tiny'); \
+print('Models pre-cached.')"
+
+# Lock down to offline AFTER prefetch is done. Runtime never reaches the network.
+ENV HF_HUB_OFFLINE=1
+ENV TRANSFORMERS_OFFLINE=1
+
+# Application code + LoRA adapter (src/ contains: asr_manager.py, asr_server.py,
+# postprocess.py, best/).
+COPY src /workspace
+
+EXPOSE 5001
+CMD ["uvicorn", "asr_server:app", "--port", "5001", "--host", "0.0.0.0"]

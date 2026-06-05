@@ -1,0 +1,16 @@
+our=newer  enemies=gemini  novice=False  rounds=50  seed=base=0
+  0%|          | 0/50 [00:00<?, ?it/s]Round 1
+
+  0%|          | 0/1200 [00:00<?, ?it/s][A
+  6%|▌         | 67/1200 [00:00<00:01, 664.49it/s][A
+                                                  [A  0%|          | 0/50 [00:00<?, ?it/s]
+Traceback (most recent call last):
+  File "/Users/jonathan/tau-pork/til-26-ae/test_ae_local.py", line 186, in <module>
+    main(
+  File "/Users/jonathan/tau-pork/til-26-ae/test_ae_local.py", line 109, in main
+    action = bot.ae(observation)
+             ^^^^^^^^^^^^^^^^^^^
+  File "/Users/jonathan/tau-pork/til-26-ae/ae_manager_new.py", line 360, in ae
+    self._base_bomb_counts.get(base_to_count, 0) + 1
+    ^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'AEManager' object has no attribute '_base_bomb_counts'

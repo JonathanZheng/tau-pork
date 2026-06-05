@@ -1,0 +1,14 @@
+fastapi>=0.117.0
+uvicorn[standard]>=0.34.0
+
+peft>=0.11.0,<0.13.0
+qwen-asr[vllm]==0.0.6
+soundfile>=0.12.1
+librosa>=0.10.0
+num2words>=0.5.14
+opencc-python-reimplemented>=0.1.7
+cn2an>=0.5.24
+jiwer>=3.0.0
+tqdm>=4.67.0
+pandas>=2.0.0
+python-dotenv>=1.0.0

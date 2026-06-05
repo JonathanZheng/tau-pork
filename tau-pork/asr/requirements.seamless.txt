@@ -1,0 +1,23 @@
+# Core inference
+torch>=2.1
+transformers>=4.40
+peft>=0.10
+accelerate>=0.27
+
+# Audio I/O
+soundfile
+librosa
+numpy
+
+# Tokenizer backend required by SeamlessM4T (sentencepiece) and as fallback (tiktoken).
+sentencepiece
+tiktoken
+
+# Postprocess deps (used by postprocess.py)
+num2words
+cn2an
+opencc-python-reimplemented
+
+# Server
+fastapi
+uvicorn[standard]

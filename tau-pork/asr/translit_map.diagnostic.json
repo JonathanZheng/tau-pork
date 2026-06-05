@@ -1,0 +1,89 @@
+{
+  "chinese": {
+    "CYPHER": {
+      "CYPER": 2,
+      "CYF": 1
+    },
+    "Cyanite": {
+      "Syanite": 2
+    }
+  },
+  "tamil": {
+    "Cyanite": {
+      "சயானைட்": 3,
+      "ஃபயானைட்": 1,
+      "சயானைட்டி": 1,
+      "சயனைட்": 1,
+      "சயனைட்டு": 1
+    },
+    "Caulfield's": {
+      "கால்ஃபீல்ட்ஸ்": 2
+    },
+    "Renhwa Media": {
+      "ரென்வா மீடியா": 2,
+      "ரேன்வா மீடியா": 1
+    },
+    "Nyari": {
+      "ஞாரி": 2
+    }
+  },
+  "malay": {
+    "Helix Tower": {
+      "Halix Tower": 2
+    },
+    "TEC": {
+      "Tech": 6,
+      "Teg": 2,
+      "Disi": 1,
+      "Taksi i": 1,
+      "Takki": 1
+    },
+    "Renhwa": {
+      "Renhua": 7,
+      "Rainhwa": 1,
+      "Renhua terlibat": 1
+    },
+    "Renhwa Media": {
+      "Renhua Media": 5,
+      "radio media ada": 1
+    },
+    "Gleam": {
+      "glim": 2,
+      "glimp": 1
+    },
+    "Zonnon": {
+      "Zonon": 3,
+      "Zoneon": 1,
+      "Zononon": 1
+    },
+    "Tavenport": {
+      "Tavernport": 3,
+      "Conclave Point": 1
+    },
+    "Takeshi Oyelaran": {
+      "Takeshi Oyalaran": 2
+    },
+    "Acolyte": {
+      "Echo Light": 2
+    },
+    "Sharpsea": {
+      "Shapsea": 2,
+      "Syapsi": 1,
+      "Syempre": 1
+    },
+    "Cape Tidak": {
+      "Cape Verde": 3
+    },
+    "Sim Jiahong": {
+      "Sim Jahong": 3,
+      "Sim Jahong i": 1,
+      "simjahong": 1
+    },
+    "Somatic": {
+      "somatik": 2
+    },
+    "payload": {
+      "Pelot": 2
+    }
+  }
+}

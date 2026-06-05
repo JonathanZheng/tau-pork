@@ -1,0 +1,5 @@
+# Docker / serving dependencies for the CHEESE submission (cheese.py).
+# Model-free BM25 — only the web server is needed. Runs CPU-only.
+
+fastapi==0.115.12
+uvicorn[standard]==0.34.2

@@ -1,0 +1,12 @@
+our=gemini  enemies=new  novice=False  rounds=3  seed=base=4
+Round 1
+Round 2
+Round 3
+
+=== results over 3 rounds ===
+our agent (gemini):  total=   450.0  mean/ep=  150.0  score=0.150
+enemies   (   new):  mean=   625.4  best= 1030.5  worst=  371.0  mean_score=0.208
+
+NOTE: our_total vs enemy_mean is NOT a clean A/B because slot 0 has
+      positional bias. For a real comparison, rerun with --our flipped
+      and the SAME --enemies and --seed; compare our_total across runs.

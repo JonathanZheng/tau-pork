@@ -1,0 +1,15 @@
+our=f23  enemies=newer  novice=False  rounds=100  seed=base=0
+  0%|          | 0/100 [00:00<?, ?it/s]Round 1
+
+  0%|          | 0/1200 [00:00<?, ?it/s][A
+                                        [A  0%|          | 0/100 [00:00<?, ?it/s]
+Traceback (most recent call last):
+  File "/Users/jonathan/tau-pork/til-26-ae/test_ae_local.py", line 198, in <module>
+    main(
+  File "/Users/jonathan/tau-pork/til-26-ae/test_ae_local.py", line 121, in main
+    action = bot.ae(observation)
+             ^^^^^^^^^^^^^^^^^^^
+  File "/Users/jonathan/tau-pork/til-26-ae/ae_manager_f23.py", line 420, in ae
+    wall_action = self._maybe_bomb_wall_for_farm(
+                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'AEManager' object has no attribute '_maybe_bomb_wall_for_farm'. Did you mean: '_maybe_bomb_wall_to_base'?

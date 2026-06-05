@@ -1,0 +1,44 @@
+--- ae_manager_new.py	2026-05-31 00:32:56
++++ ae_manager_gemini.py	2026-05-31 00:51:22
+@@ -670,7 +670,18 @@
+ 
+         proposed_safe = is_safe(proposed)
+         if not must_flee and proposed_safe:
+-            return proposed
++            # Proactive Blast Evacuation: Never linger in an enemy blast.
++            # If we are in a blast, we must take a movement action (FORWARD/BACKWARD)
++            # that crosses it safely. Idle actions (STAY/TURN) are rejected, forcing
++            # the agent to route immediately to safety via _bfs_to_safe.
++            in_blast = False
++            for (bx, by) in self.bsm.enemy_bombs:
++                if agent_pos in self._blast_cells_from((bx, by)):
++                    in_blast = True
++                    break
++            
++            if not (in_blast and proposed in (STAY, TURN_LEFT, TURN_RIGHT)):
++                return proposed
+ 
+         legal_safe = []
+         best_unsafe_action = proposed
+@@ -928,15 +939,13 @@
+         """Bomb-supply-sized detour budget. Zero-bomb → farm resources first.
+         Burst mode forces detour budget to 0 (direct path to base).
+         When all enemy bases are destroyed → attack/defend/farm-missions mode."""
+-        # Bug fix: zero bombs → farming is the path (don't STAY in base range).
++        # Unified 0-bomb logic: when we have 0 bombs, we cannot damage the base.
++        # So we switch to dynamic value-farming (highest score per distance) to 
++        # seamlessly harvest Missions (5 points) and Resources (2 points).
+         if team_bombs == 0:
+-            res = self.bsm.nearest_known_tile(agent_pos, TileState.RESOURCE)
+-            if res is not None:
+-                return res
+-            frontier = self.bsm.center_biased_frontier(agent_pos)
+-            if frontier is not None:
+-                return frontier
+-            # Last resort: head toward base anyway so we don't STAY.
++            return self._post_bases_target(
++                agent_pos, current_enemies or [], base_threats or [], team_bombs
++            )
+ 
+         base = self._nearest_base(agent_pos) if self.known_enemy_bases else None
+         # If we're standing on the nearest base, pick the next-nearest instead.

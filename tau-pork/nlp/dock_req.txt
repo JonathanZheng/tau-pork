@@ -1,0 +1,16 @@
+# Dependencies for the NLP container (copied to /workspace/requirements.txt
+# by the Dockerfile). The nvcr pytorch base ships torch; we add the rest.
+
+fastapi==0.115.12
+uvicorn[standard]==0.34.2
+
+# Inference
+vllm>=0.10.0,<0.16.0
+transformers>=4.56.0,<5
+tokenizers>=0.21
+accelerate>=0.34.0
+huggingface_hub>=0.26.0
+
+# Retrieval
+rank-bm25>=0.2.2
+numpy

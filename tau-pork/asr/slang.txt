@@ -1,0 +1,97 @@
+# Proper nouns and English terms extracted from asr.jsonl ground truth.
+# These appear embedded in non-English (Malay/Tamil/Chinese) sentences.
+# The ASR model needs to output these in English, not transliterate them.
+
+# Core proper nouns (fictional world)
+CYPHER
+Conclave
+Cyanite
+Edge
+Daybreak
+Haven
+Sarento
+New Mewan
+Phi
+Nyari
+ONE Network
+Phyrexis
+Kashikari
+Genesis Labs
+Daybreak Project
+Cape Tidak
+First Dreamer
+Reverend Magistrate Kestrelian
+CGC
+Fullwalker
+TEC
+Helix Tower
+Renhwa
+Dreaming of Daybreak
+Ashcastle
+Gleam
+WTO
+Opted
+Opting
+SLF
+Black Box
+Somatic
+Somaticsconc
+Edgedancer
+Caulfield's
+Sharpsea
+Zonnon
+Floodwall
+Spirit Liberation Front
+Sim Jiahong
+Takeshi Oyelaran
+Nyari Confederation
+Dyson swarm
+North Haven
+Central Haven
+West Haven
+East Haven
+Cyanite Industries
+Shivers
+Tavenport
+ONE Network Enterprises
+Phyrexis Group
+Devika Oranyan
+Renhwa Media
+Sharpsea Bloc
+Edge Corporation
+Park Soo-Hyun
+Madame Veyanova
+We The Opted
+Acolyte
+Clairos Governance Council
+The Cube
+Meridian
+Caulfield's Casino
+Accommodationist
+Havenite
+Canian
+Kashikari Hegemony
+Biodealer
+Speakeasy
+Quicksilver
+
+# Technical/common English words that also appear mid-sentence in non-English audio
+# and may be transliterated by the model without this hint
+nanobots
+nanobot
+avatar
+neon
+launchpad
+overlay
+solar
+panel
+satellite
+glitch
+simulation
+electromagnetic
+clinic
+Credits
+Acolytes
+payload
+cryptographic
+encryption

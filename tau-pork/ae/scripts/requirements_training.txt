@@ -1,0 +1,12 @@
+stable-baselines3>=2.3.0
+sb3-contrib>=2.3.0
+torch>=2.0.0
+flask>=3.0.0
+requests>=2.31.0
+tqdm>=4.66.0
+python-dotenv>=1.0.0
+numpy>=1.24.0
+omegaconf>=2.3.0
+pettingzoo>=1.25.0
+gymnasium>=1.1.0
+imageio>=2.37.0

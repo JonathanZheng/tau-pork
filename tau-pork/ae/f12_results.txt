@@ -1,0 +1,19 @@
+our=f12  enemies=newer  novice=False  rounds=100  seed=base=0
+  0%|          | 0/100 [00:00<?, ?it/s]Round 1
+
+  0%|          | 0/1200 [00:00<?, ?it/s][A
+  6%|▌         | 66/1200 [00:00<00:01, 659.48it/s][A
+                                                  [A  0%|          | 0/100 [00:00<?, ?it/s]
+Traceback (most recent call last):
+  File "/Users/jonathan/tau-pork/til-26-ae/test_ae_local.py", line 198, in <module>
+    main(
+  File "/Users/jonathan/tau-pork/til-26-ae/test_ae_local.py", line 121, in main
+    action = bot.ae(observation)
+             ^^^^^^^^^^^^^^^^^^^
+  File "/Users/jonathan/tau-pork/til-26-ae/ae_manager_f12.py", line 353, in ae
+    bomb_action, base_to_count = self._maybe_bomb_base(
+                                 ^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/jonathan/tau-pork/til-26-ae/ae_manager_f12.py", line 819, in _maybe_bomb_base
+    hits = self._base_bomb_counts.get(base, 0)
+           ^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'AEManager' object has no attribute '_base_bomb_counts'

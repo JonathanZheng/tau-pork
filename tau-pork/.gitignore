@@ -1,0 +1,9 @@
+asr/checkpoints
+asr/epoch_2
+asr/epoch_3
+asr/merged_model
+asr/merged_model_3
+asr/asr.zip
+asr/asr
+
+nlp/outputs
