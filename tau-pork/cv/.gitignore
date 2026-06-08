@@ -1,0 +1,8 @@
+*.pt
+models/
+dataset*/
+runs/
+images/
+*_results.json
+__pycache__/
+.ipynb_checkpoints/
