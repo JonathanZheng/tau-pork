@@ -59,29 +59,44 @@ def _make_opponent(pid: str):
 
 
 class HttpActor:
-    """Drives the participant slot by calling its HTTP server. Returns None on
-    any failure (timeout / transport / malformed) so the turn becomes a no-op —
-    never raising into the loop. Mirrors the eval job's EndpointActor."""
+    """Drives one player slot via HTTP.  Uses a single persistent AsyncClient so
+    connections are kept alive across turns — avoids a TCP handshake per call.
+    Falls back to a fresh connection automatically on any transport error."""
 
     def __init__(self, url: str, timeout: float) -> None:
         self.url = url.rstrip("/")
         self.timeout = timeout
         self.calls = 0
         self.errors = 0
+        # created lazily on first decide() call (must be inside an async context)
+        self._client: httpx.AsyncClient | None = None
+
+    def _client_or_new(self) -> httpx.AsyncClient:
+        if self._client is None:
+            self._client = httpx.AsyncClient(timeout=self.timeout)
+        return self._client
 
     async def decide(self, observation: dict) -> ActionPayload | None:
         self.calls += 1
         try:
-            async with httpx.AsyncClient() as client:
-                r = await client.post(
-                    f"{self.url}/observe", json=observation, timeout=self.timeout
-                )
-                r.raise_for_status()
-                return payload_from_dict(r.json())
+            r = await self._client_or_new().post(
+                f"{self.url}/observe", json=observation
+            )
+            r.raise_for_status()
+            return payload_from_dict(r.json())
         except Exception as exc:  # noqa: BLE001
             self.errors += 1
-            print(f"participant endpoint error (call {self.calls}): {exc}")
+            # drop the client so the next call gets a fresh connection
+            if self._client is not None:
+                await self._client.aclose()
+                self._client = None
+            print(f"endpoint {self.url} error (call {self.calls}): {exc}")
             return None
+
+    async def aclose(self) -> None:
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None
 
 
 class HarnessRunner(GameRunner):
@@ -133,6 +148,10 @@ async def _wait_healthy(url: str, timeout: float = 120.0) -> None:
 def main() -> None:
     url = os.environ.get("PARTICIPANT_URL", "http://localhost:6700")
     opponent_urls_raw = os.environ.get("OPPONENT_URLS", "")
+    # ARENA_MAX_TURNS lets you run short games for quick testing (e.g. 100).
+    # Defaults to MAX_TURNS (300) so the official eval is never affected.
+    _raw_turns = os.environ.get("ARENA_MAX_TURNS", "").strip()
+    game_max_turns = int(_raw_turns) if _raw_turns.isdigit() else MAX_TURNS
 
     opp_ids = [f"player-{i}" for i in range(1, NUM_OPPONENTS + 1)]
     regs = [PlayerRegistration(PARTICIPANT_ID, PARTICIPANT_ID, "http://participant")]
@@ -165,7 +184,7 @@ def main() -> None:
         seed=GAME_SEED,
         map_width=MAP_WIDTH,
         map_height=MAP_HEIGHT,
-        max_turns=MAX_TURNS,
+        max_turns=game_max_turns,
         response_timeout=RESPONSE_TIMEOUT,
     )
 
@@ -174,9 +193,13 @@ def main() -> None:
         if arena_mode
         else "in-process RandomAgent × 19"
     )
+    turns_label = (
+        f"{game_max_turns} (ARENA_MAX_TURNS override)" if game_max_turns != MAX_TURNS
+        else str(game_max_turns)
+    )
     print(
         f"harness: player-0 ({url}) vs {NUM_OPPONENTS} opponents [{mode_label}] | "
-        f"seed={GAME_SEED} {MAP_WIDTH}×{MAP_HEIGHT} turns={MAX_TURNS}"
+        f"seed={GAME_SEED} {MAP_WIDTH}×{MAP_HEIGHT} turns={turns_label}"
     )
 
     # ── Wait for all HTTP endpoints in parallel ────────────────────────────────
@@ -233,6 +256,13 @@ def main() -> None:
         print(f"  endpoint: {actor.calls} calls, {actor.errors} errors/timeouts")
 
     print("=" * 60)
+
+    # close persistent HTTP connections
+    async def _close_all() -> None:
+        for a in actors.values():
+            if isinstance(a, HttpActor):
+                await a.aclose()
+    asyncio.run(_close_all())
 
     # exit 0 only if player-0 is the sole survivor; non-zero otherwise
     # (useful for scripting: `docker compose … ; echo "exit $?"`)

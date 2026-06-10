@@ -60,6 +60,9 @@ services:
   # ── harness override: tell it to HTTP-call all 19 opponents ───────────────
   harness:
     environment:
+      # quick test: ARENA_MAX_TURNS=100 docker compose … up --build
+      # full competition length: omit (defaults to 300)
+      ARENA_MAX_TURNS: "${ARENA_MAX_TURNS:-300}"
       OPPONENT_URLS: >-
         http://algo-01:6700,http://algo-02:6700,http://algo-03:6700,
         http://algo-04:6700,http://algo-05:6700,http://algo-06:6700,
