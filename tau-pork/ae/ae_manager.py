@@ -51,6 +51,7 @@ import numpy as np
 
 from scripts.belief_state import (
     CH_ENEMY_AGENT,
+    CH_ENEMY_BOMB,
     CH_VISIBLE,
     BeliefStateManager,
     TileState,
@@ -107,7 +108,7 @@ _DEFEND_FARM_LEASH    = _BASE_VISION_RADIUS  # only farm tiles within this of ba
 # were non-relocating turns. Commit to the chosen static target until reached
 # or consumed; switch only if a fresh target is clearly closer.
 _TARGET_SWITCH_MARGIN = 2    # adopt a new static target only if >=2 cells closer
-_TARGET_COMMIT_MAX    = 12   # force a re-pick if a target stays unreached this long
+_TARGET_COMMIT_MAX    = 6    # force a re-pick if a target stays unreached this long
 
 # Blast-aware routing: extra path cost for entering an enemy-bomb blast cell.
 # Higher = more willing to detour around danger; capped so we still push through
@@ -175,6 +176,14 @@ class AEManager:
         # Consecutive ticks we attempted to act but our cell did not change.
         # Catches turn-in-place spins where _last_action is never FORWARD/BACK.
         self._stuck_count: int = 0
+        # Bomb-planting confirmation. A bomb position is "confirmed" iff we
+        # directly saw the planting event: the cell was visible last step with
+        # no bomb, and a bomb appears this step. For un-confirmed bombs (BSM
+        # off-view drift, inference, or re-acquired bombs) the observed timer
+        # is treated as untrustworthy in _dodge_override → flee immediately.
+        self._prev_visible_cells: set[tuple[int, int]] = set()
+        self._prev_bomb_cells:    set[tuple[int, int]] = set()
+        self._confirmed_planted:  set[tuple[int, int]] = set()
         # Movement-target hysteresis (see _stabilize_target). Persist the chosen
         # static target across steps so we stop dithering between equal options.
         self._committed_target: tuple[int, int] | None = None
@@ -240,6 +249,36 @@ class AEManager:
         self._apply_bomb_clearance(step)
         # Walls may have been mutated above; reset blast cache for this step.
         self._blast_cache.clear()
+
+        # Bomb-planting confirmation: decode this step's agent viewcone for
+        # visibility + bomb cells, then confirm bombs whose planting we just
+        # observed (cell was visible last step with no bomb, now has a bomb).
+        # Un-confirmed bombs will trigger immediate flee in _dodge_override.
+        current_visible: set[tuple[int, int]] = set()
+        current_bomb_cells: set[tuple[int, int]] = set()
+        vc = obs.get("agent_viewcone")
+        if vc is not None:
+            vc = np.asarray(vc, dtype=np.float32)
+            H, W = vc.shape[:2]
+            ax0 = int(obs["location"][0])
+            ay0 = int(obs["location"][1])
+            dir0 = int(obs["direction"])
+            wx_grid, wy_grid = _world_coords_for_viewcone(
+                ax0, ay0, dir0, H, W, self.bsm.vc_left, self.bsm.vc_behind,
+            )
+            for r, c in zip(*np.where(vc[:, :, CH_VISIBLE] > 0.5)):
+                wx, wy = int(wx_grid[r, c]), int(wy_grid[r, c])
+                if 0 <= wx < _GRID_SIZE and 0 <= wy < _GRID_SIZE:
+                    current_visible.add((wx, wy))
+                    if vc[r, c, CH_ENEMY_BOMB] > 0.5:
+                        current_bomb_cells.add((wx, wy))
+        for pos in current_bomb_cells:
+            if pos in self._prev_visible_cells and pos not in self._prev_bomb_cells:
+                self._confirmed_planted.add(pos)
+        # Drop bombs that no longer exist (exploded / cleared / dropped by BSM).
+        self._confirmed_planted &= set(self.bsm.enemy_bombs.keys())
+        self._prev_visible_cells = current_visible
+        self._prev_bomb_cells = current_bomb_cells
 
         agent_pos  = (int(obs["location"][0]), int(obs["location"][1]))
         agent_dir  = int(obs["direction"])
@@ -315,7 +354,7 @@ class AEManager:
             agent_pos, team_bombs, raw_mask
         )
         if bomb_action is not None:
-            final = self._dodge_override(agent_pos, agent_dir, bomb_action, raw_mask)
+            final = self._dodge_override(agent_pos, agent_dir, bomb_action, raw_mask, current_enemies)
             if final == PLACE_BOMB:
                 self._base_bomb_counts[base_to_count] = (
                     self._base_bomb_counts.get(base_to_count, 0) + 1
@@ -329,7 +368,7 @@ class AEManager:
             agent_pos, team_bombs, raw_mask, current_enemies
         )
         if kill_action is not None:
-            final = self._dodge_override(agent_pos, agent_dir, kill_action, raw_mask)
+            final = self._dodge_override(agent_pos, agent_dir, kill_action, raw_mask, current_enemies)
             if final == PLACE_BOMB:
                 self._record_bomb(agent_pos, step)
             phase = "P3B" if final == PLACE_BOMB else "P3B->dodge"
@@ -337,10 +376,10 @@ class AEManager:
 
         # ── Phase 3C — anti-blocker bomb (break agent-collision deadlock) ────
         blocker_action = self._maybe_bomb_blocker(
-            agent_pos, team_bombs, raw_mask, current_enemies, movement_stuck
+            agent_pos, agent_dir, team_bombs, raw_mask, current_enemies, movement_stuck
         )
         if blocker_action is not None:
-            final = self._dodge_override(agent_pos, agent_dir, blocker_action, raw_mask)
+            final = self._dodge_override(agent_pos, agent_dir, blocker_action, raw_mask, current_enemies)
             if final == PLACE_BOMB:
                 self._record_bomb(agent_pos, step)
             phase = "P3C" if final == PLACE_BOMB else "P3C->dodge"
@@ -351,7 +390,7 @@ class AEManager:
             agent_pos, team_bombs, burst_mode, current_enemies, base_view_enemies
         )
         # Commit to a static target across steps to stop equidistant dithering.
-        target = self._stabilize_target(agent_pos, target)
+        target = self._stabilize_target(agent_pos, target, team_bombs)
         if self._instr_enabled:
             self._instr_target = target
 
@@ -371,7 +410,7 @@ class AEManager:
                     agent_pos, agent_dir, target, team_bombs, raw_mask
                 )
         if wall_action is not None:
-            final = self._dodge_override(agent_pos, agent_dir, wall_action, raw_mask)
+            final = self._dodge_override(agent_pos, agent_dir, wall_action, raw_mask, current_enemies)
             if final == PLACE_BOMB:
                 self._record_bomb(agent_pos, step)
             phase = "P5" if final == PLACE_BOMB else "P5->dodge"
@@ -398,7 +437,7 @@ class AEManager:
             # enemy adjacent — the latter is the freeze case where the chosen
             # action is a pointless turn that never trips the step-onto check.
             adjacent_enemy = any(
-                max(abs(ex - agent_pos[0]), abs(ey - agent_pos[1])) == 1
+                max(abs(ex - agent_pos[0]), abs(ey - agent_pos[1])) <= 2
                 for ex, ey in current_enemies
             )
             if target_cell in set(current_enemies) or (
@@ -417,7 +456,7 @@ class AEManager:
                 # be a no-op and Phase 3C may handle it next turn.
 
         pre_dodge = action
-        final = self._dodge_override(agent_pos, agent_dir, action, raw_mask)
+        final = self._dodge_override(agent_pos, agent_dir, action, raw_mask, current_enemies)
 
         # Defer _record_bomb until dodge confirms (mirrors Phase 3A/3B/3C/5).
         if collision_bombed and final == PLACE_BOMB:
@@ -564,7 +603,7 @@ class AEManager:
             danger |= self._blast_cells_from((bx, by))
         return danger
 
-    def _escape_dist(self, pos: tuple[int, int], blast: set[tuple[int, int]]) -> int:
+    def _escape_dist(self, pos: tuple[int, int], blast: set[tuple[int, int]], current_enemies: list[tuple[int, int]] = None) -> int:
         """BFS distance from pos to nearest cell NOT in blast."""
         if pos not in blast:
             return 0
@@ -583,6 +622,8 @@ class AEManager:
                     nb = (nx, ny)
                     if nb in visited:
                         continue
+                    if current_enemies and nb in current_enemies:
+                        continue
                     visited.add(nb)
                     if nb not in blast:
                         return dist
@@ -598,61 +639,105 @@ class AEManager:
         agent_dir: int,
         proposed: int,
         raw_mask: np.ndarray,
+        current_enemies: list[tuple[int, int]] = None,
     ) -> int:
-        """Dynamic escape-time dodge: check each bomb's timer vs escape distance.
-        Must flee current cell if escape_dist(current) > timer.
-        Don't step to target if escape_dist(target) >= timer.
-        """
+        """Dynamic escape-time dodge: check each bomb's timer vs escape distance."""
         if not self.bsm.enemy_bombs:
             return proposed
 
-        target_cell = self._target_cell(agent_pos, agent_dir, proposed)
+        def is_safe(action: int) -> bool:
+            t_cell = self._target_cell(agent_pos, agent_dir, action)
+            for (bx, by), timer in self.bsm.enemy_bombs.items():
+                confirmed = (bx, by) in self._confirmed_planted
+                effective_timer = timer if confirmed else 1
+                blast = self._blast_cells_from((bx, by))
+                esc_target = self._escape_dist(t_cell, blast, current_enemies)
+                entering_new = t_cell in blast and agent_pos not in blast
+                margin = 1 if entering_new else 0
+                if t_cell in blast and esc_target + margin >= effective_timer:
+                    return False
+            return True
 
+        must_flee = False
         for (bx, by), timer in self.bsm.enemy_bombs.items():
+            confirmed = (bx, by) in self._confirmed_planted
+            effective_timer = timer if confirmed else 1
             blast = self._blast_cells_from((bx, by))
-            esc_current = self._escape_dist(agent_pos, blast)
-            esc_target = self._escape_dist(target_cell, blast)
-
-            # Must flee current position if we can't escape in time.
-            # Use >= (not >) for a 1-step safety margin: start fleeing one step
-            # early so a single enemy blocking the escape path can't doom us.
-            if agent_pos in blast and esc_current >= timer:
+            esc_current = self._escape_dist(agent_pos, blast, current_enemies)
+            if agent_pos in blast and esc_current >= effective_timer:
+                must_flee = True
                 break
-            # Don't step into a cell we can't escape from in time. When this is a
-            # VOLUNTARY entry (we're currently safe, stepping into new danger)
-            # apply an extra 1-step margin so we don't walk into a tight-escape
-            # blast cell that an enemy could trap us in. Forced moves (already in
-            # blast) keep the base margin so we don't over-restrict our escape.
-            entering_new = target_cell in blast and agent_pos not in blast
-            margin = 1 if entering_new else 0
-            if target_cell in blast and esc_target + margin >= timer:
-                break
-        else:
-            # No bomb triggered dodge condition.
-            return proposed
 
-        # Dodge to nearest safe cell, preferring one in base blast range.
-        danger = self._danger_cells()
-        safe = self._bfs_to_safe(agent_pos, danger)
-        if safe is None:
-            return proposed
+        proposed_safe = is_safe(proposed)
+        if not must_flee and proposed_safe:
+            # Proactive Blast Evacuation: Never linger in an enemy blast.
+            # If we are in a blast, we must take a movement action (FORWARD/BACKWARD)
+            # that crosses it safely. Idle actions (STAY/TURN) are rejected, forcing
+            # the agent to route immediately to safety via _bfs_to_safe.
+            in_blast = False
+            for (bx, by) in self.bsm.enemy_bombs:
+                if agent_pos in self._blast_cells_from((bx, by)):
+                    in_blast = True
+                    break
+            
+            if not (in_blast and proposed in (STAY, TURN_LEFT, TURN_RIGHT)):
+                return proposed
 
-        step_action = self.bsm.first_step_action(agent_pos, agent_dir, safe)
-        if step_action is not None and raw_mask[step_action]:
-            return step_action
+        legal_safe = []
+        best_unsafe_action = proposed
+        min_max_danger = float('inf')
 
-        # Final fallback — any legal action that doesn't step into danger.
         for alt in (FORWARD, BACKWARD, TURN_RIGHT, TURN_LEFT, STAY):
             if not raw_mask[alt]:
                 continue
+                
+            t_cell = self._target_cell(agent_pos, agent_dir, alt)
+            alt_safe = True
+            action_max_danger = -float('inf')
+            
+            for (bx, by), timer in self.bsm.enemy_bombs.items():
+                confirmed = (bx, by) in self._confirmed_planted
+                effective_timer = timer if confirmed else 1
+                blast = self._blast_cells_from((bx, by))
+                esc_target = self._escape_dist(t_cell, blast, current_enemies)
+                entering_new = t_cell in blast and agent_pos not in blast
+                margin = 1 if entering_new else 0
+                
+                if t_cell in blast:
+                    danger_val = esc_target + margin - effective_timer
+                    action_max_danger = max(action_max_danger, danger_val)
+                    if danger_val >= 0:
+                        alt_safe = False
+                        
+            if alt_safe:
+                legal_safe.append(alt)
+            else:
+                if action_max_danger < min_max_danger:
+                    min_max_danger = action_max_danger
+                    best_unsafe_action = alt
+
+        if not legal_safe:
+            # We are dead no matter what, but try our best to escape
+            return best_unsafe_action
+
+        danger = self._danger_cells()
+        safe_cell = self._bfs_to_safe(agent_pos, danger, current_enemies)
+        if safe_cell is not None:
+            step_action = self.bsm.first_step_action(agent_pos, agent_dir, safe_cell)
+            if step_action in legal_safe:
+                return step_action
+
+        for alt in legal_safe:
             if self._target_cell(agent_pos, agent_dir, alt) not in danger:
                 return alt
-        return proposed
+        
+        return legal_safe[0]
 
     def _bfs_to_safe(
         self,
         agent_pos: tuple[int, int],
         danger: set[tuple[int, int]],
+        current_enemies: list[tuple[int, int]] = None,
     ) -> tuple[int, int] | None:
         """BFS through passable cells. Returns the first safe cell that's ALSO
         in blast range of target_base if one is reachable at the same BFS
@@ -677,6 +762,8 @@ class AEManager:
                         continue
                     nb = (nx, ny)
                     if nb in visited:
+                        continue
+                    if current_enemies and nb in current_enemies:
                         continue
                     visited.add(nb)
                     if nb not in danger:
@@ -775,17 +862,13 @@ class AEManager:
     def _maybe_bomb_blocker(
         self,
         agent_pos: tuple[int, int],
+        agent_dir: int,
         team_bombs: int,
         raw_mask: np.ndarray,
         current_enemies: list[tuple[int, int]],
         movement_stuck: bool,
     ) -> int | None:
-        """Plant a bomb to force an enemy off our path when we're deadlocked.
-
-        Triggers when our previous movement action failed (we didn't move) AND
-        an enemy is in any directly-adjacent cell. The bomb either forces them
-        to flee (good — we can advance) or hits them if they stay (also good).
-        No friendly fire in this game, so bombing near our own base is safe."""
+        """Plant a bomb to force an enemy off our path when we're deadlocked."""
         if not movement_stuck or team_bombs <= 0 or not raw_mask[PLACE_BOMB]:
             return None
         ax, ay = agent_pos
@@ -856,15 +939,13 @@ class AEManager:
         """Bomb-supply-sized detour budget. Zero-bomb → farm resources first.
         Burst mode forces detour budget to 0 (direct path to base).
         When all enemy bases are destroyed → attack/defend/farm-missions mode."""
-        # Bug fix: zero bombs → farming is the path (don't STAY in base range).
+        # Unified 0-bomb logic: when we have 0 bombs, we cannot damage the base.
+        # So we switch to dynamic value-farming (highest score per distance) to 
+        # seamlessly harvest Missions (5 points) and Resources (2 points).
         if team_bombs == 0:
-            res = self.bsm.nearest_known_tile(agent_pos, TileState.RESOURCE)
-            if res is not None:
-                return res
-            frontier = self.bsm.center_biased_frontier(agent_pos)
-            if frontier is not None:
-                return frontier
-            # Last resort: head toward base anyway so we don't STAY.
+            return self._post_bases_target(
+                agent_pos, current_enemies or [], base_threats or [], team_bombs
+            )
 
         base = self._nearest_base(agent_pos) if self.known_enemy_bases else None
         # If we're standing on the nearest base, pick the next-nearest instead.
@@ -882,17 +963,15 @@ class AEManager:
                 base = None
         if base is None:
             return self._post_bases_target(
-                agent_pos, current_enemies or [], base_threats or []
+                agent_pos, current_enemies or [], base_threats or [], team_bombs
             )
 
-        if burst_mode:
+        if burst_mode or team_bombs >= 5:
             budget = 0
         elif team_bombs <= 2:
             budget = 4
-        elif team_bombs <= 4:
-            budget = 2
         else:
-            budget = 1
+            budget = 2
 
         detour = self._pick_detour_tile(agent_pos, base, budget)
         return detour if detour is not None else base
@@ -909,7 +988,7 @@ class AEManager:
         )
 
     def _stabilize_target(
-        self, agent_pos: tuple[int, int], fresh: tuple[int, int] | None,
+        self, agent_pos: tuple[int, int], fresh: tuple[int, int] | None, team_bombs: int,
     ) -> tuple[int, int] | None:
         """Hysteresis over the movement target to stop the agent dithering
         between near-equidistant static tiles (the cause of ~40% non-relocating
@@ -933,6 +1012,13 @@ class AEManager:
             or self._committed_age >= _TARGET_COMMIT_MAX  # stale safety valve
         ):
             keep = None
+            
+        if keep is not None and team_bombs == 0:
+            if self.bsm.astar(agent_pos, keep) is None:
+                through = self._astar_through_destr(agent_pos, keep)
+                if through is not None and len(through) >= 2:
+                    keep = None
+                    
         if keep is not None and keep != fresh:
             d_keep = abs(keep[0] - agent_pos[0]) + abs(keep[1] - agent_pos[1])
             d_fresh = abs(fresh[0] - agent_pos[0]) + abs(fresh[1] - agent_pos[1])
@@ -948,6 +1034,7 @@ class AEManager:
         agent_pos: tuple[int, int],
         current_enemies: list[tuple[int, int]],
         base_threats: list[tuple[int, int]],
+        team_bombs: int,
     ) -> tuple[int, int] | None:
         """Movement target when all enemy bases are destroyed — defend home.
 
@@ -964,19 +1051,38 @@ class AEManager:
         # fallback (attack closest enemy → mission → resource → frontier).
         home = self.bsm.ally_base_pos if _DEFEND_MODE_ENABLED else None
         if home is None:
-            # Fallback (base unknown): old attack → mission → resource → frontier.
-            if current_enemies:
-                return min(
-                    current_enemies,
-                    key=lambda e: max(abs(e[0] - agent_pos[0]),
-                                      abs(e[1] - agent_pos[1])),
-                )
-            mis = self.bsm.nearest_known_tile(agent_pos, TileState.MISSION)
-            if mis is not None:
-                return mis
-            res = self.bsm.nearest_known_tile(agent_pos, TileState.RESOURCE)
-            if res is not None:
-                return res
+            dists = self.bsm.bfs_distances(agent_pos)
+            best_target = None
+            best_score = -1.0
+            
+            for m in self.bsm.known_missions:
+                d = dists.get(m)
+                if d is not None:
+                    score = 5.0 / (d + 1)
+                    if score > best_score:
+                        best_score, best_target = score, m
+                        
+            for r in self.bsm.known_resources:
+                d = dists.get(r)
+                if d is not None:
+                    score = 2.0 / (d + 1)
+                    if score > best_score:
+                        best_score, best_target = score, r
+                        
+            if team_bombs >= 5:
+                for e in current_enemies:
+                    d = dists.get(e)
+                    if d is not None:
+                        blast = self._blast_cells_from(e)
+                        vec = self.last_vectors.get(e)
+                        min_safe = self._enemy_min_safe_dist(e, blast, vec)
+                        if min_safe > _BOMB_TIMER:
+                            score = 4.0 / (d + 1)
+                            if score > best_score:
+                                best_score, best_target = score, e
+                                
+            if best_target is not None:
+                return best_target
             return self.bsm.center_biased_frontier(agent_pos)
 
         hx, hy = home
