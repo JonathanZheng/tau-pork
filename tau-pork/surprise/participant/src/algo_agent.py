@@ -130,7 +130,10 @@ class AlgoAgent(PlayerAgent):
                         occupied.add(spot)
                         gold -= cost
             elif btype == "Factory":
-                ut, cost = "Tank", UNIT_STATS["Tank"].gold_cost
+                # Alternate: Tank every 2 turns, Artillery every 2 turns
+                # (Artillery queues 2 turns but range-3 splash is worth it)
+                ut = "Artillery" if (turn % 4 < 2) else "Tank"
+                cost = UNIT_STATS[ut].gold_cost
                 if gold >= cost:
                     spot = _free_adj(grid, b["q"], b["r"], occupied)
                     if spot:
@@ -173,8 +176,9 @@ class AlgoAgent(PlayerAgent):
         # ══════════════════════════════════════════════════════════════════════
         # 4. COMBAT: attack + move for each own unit
         # ══════════════════════════════════════════════════════════════════════
-        # Primary move target: nearest hostile enemy to own Base that's lowest HP.
-        move_tgt = _primary_move_target(grid, own_base_coord, hostile_units, hostile_buildings)
+        # Global rally target: highest-priority enemy (used as fallback when
+        # no per-unit nearest target can be found).
+        rally_tgt = _primary_move_target(grid, own_base_coord, hostile_units, hostile_buildings)
 
         # Check if our Base is threatened (enemy within defend radius).
         base_threatened = (
@@ -200,21 +204,25 @@ class AlgoAgent(PlayerAgent):
                     target=HexCoord(atk_tgt["q"], atk_tgt["r"]),
                 ))
 
-            # ── move: toward primary target or defend base ────────────────────
+            # ── move: each unit picks its OWN nearest hostile target ──────────
+            # This distributes force across the map and avoids traffic jams.
             if mr <= 0:
                 continue
 
             if base_threatened and own_base_coord is not None:
-                # Some units should defend; others can still advance.
-                # Simple heuristic: if this unit is farther from base than average,
-                # pull it back; otherwise keep advancing.
                 dist_to_base = grid.distance(here, own_base_coord)
                 if dist_to_base > 3:
                     dest = own_base_coord
                 else:
-                    dest = HexCoord(move_tgt["q"], move_tgt["r"]) if move_tgt else own_base_coord
-            elif move_tgt is not None:
-                dest = HexCoord(move_tgt["q"], move_tgt["r"])
+                    per_unit_tgt = _nearest_hostile(grid, here, hostile_all)
+                    dest = HexCoord(per_unit_tgt["q"], per_unit_tgt["r"]) if per_unit_tgt else own_base_coord
+            elif hostile_all:
+                # Each unit moves toward its OWN nearest hostile (prioritise
+                # enemy Bases over stray units for the knockout blow).
+                per_unit_tgt = _nearest_hostile(grid, here, hostile_all)
+                dest = HexCoord(per_unit_tgt["q"], per_unit_tgt["r"]) if per_unit_tgt else here
+            elif rally_tgt is not None:
+                dest = HexCoord(rally_tgt["q"], rally_tgt["r"])
             else:
                 # No hostiles visible: explore toward map center.
                 center = HexCoord(grid.width // 2, grid.height // 2)
@@ -263,7 +271,10 @@ def _next_build(turn: int, nm: int, nb: int, nf: int, gold: int) -> str | None:
         return "Factory"
     if nm < _MINE_TARGET and nf == 0:
         return "Mine"   # more Mines while saving for Factory
-    # Phase 3: expand factory after first one
+    # 2nd Barracks: double infantry production when income is stable
+    if nb < 2 and nm >= 2:
+        return "Barracks"
+    # Phase 3: expand factory
     if nf < 1 and turn >= 30 and gold >= BUILDING_STATS["Factory"].gold_cost:
         return "Factory"
     if nm < _MINE_TARGET:
@@ -363,6 +374,22 @@ def _primary_move_target(
     if not candidates:
         return None
     return min(candidates, key=lambda x: x[0])[1]
+
+
+def _nearest_hostile(
+    grid: HexGrid,
+    here: HexCoord,
+    enemies: list[dict],
+) -> dict | None:
+    """Nearest hostile to `here`, biased to prefer enemy Bases (high-value kill)."""
+    if not enemies:
+        return None
+    def score(e: dict) -> float:
+        d = grid.distance(here, HexCoord(e["q"], e["r"]))
+        is_base = e.get("type") == "Base"
+        # Enemy bases are worth marching a bit further to reach
+        return d - (3 if is_base else 0)
+    return min(enemies, key=score)
 
 
 def _best_in_range(
