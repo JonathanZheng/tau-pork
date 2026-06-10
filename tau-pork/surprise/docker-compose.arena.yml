@@ -1,0 +1,90 @@
+# Arena self-play overlay.
+#
+# Replaces the 19 in-process RandomAgent opponents with 19 copies of the
+# algo container so you can test all your models head-to-head.
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.arena.yml up --build
+#
+# Host-port map (all forward to container :6700):
+#   8000  participant  (player-0 — the one you're benchmarking)
+#   8001  algo-01      (player-1)
+#   …
+#   8019  algo-19      (player-19)
+#
+# To swap a different image in for one slot set its image: key below, or
+# build it with a distinct tag (e.g. til26-participant:v4) and override here.
+
+x-algo: &algo
+  image: til26-participant:local
+  environment:
+    AGENT: "algo"
+    NO_PROXY: "participant,harness,localhost,127.0.0.1"
+  mem_limit: 256m
+  cpus: "0.25"
+  networks: [arena]
+  healthcheck:
+    test: ["CMD", "python", "-c",
+      "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:6700/health').status==200 else 1)"]
+    interval: 5s
+    timeout: 3s
+    retries: 12
+
+services:
+
+  # expose participant on the host so you can reach it from outside Docker
+  participant:
+    ports: ["8000:6700"]
+
+  # ── 19 opponent slots ──────────────────────────────────────────────────────
+  algo-01: { <<: *algo, ports: ["8001:6700"] }
+  algo-02: { <<: *algo, ports: ["8002:6700"] }
+  algo-03: { <<: *algo, ports: ["8003:6700"] }
+  algo-04: { <<: *algo, ports: ["8004:6700"] }
+  algo-05: { <<: *algo, ports: ["8005:6700"] }
+  algo-06: { <<: *algo, ports: ["8006:6700"] }
+  algo-07: { <<: *algo, ports: ["8007:6700"] }
+  algo-08: { <<: *algo, ports: ["8008:6700"] }
+  algo-09: { <<: *algo, ports: ["8009:6700"] }
+  algo-10: { <<: *algo, ports: ["8010:6700"] }
+  algo-11: { <<: *algo, ports: ["8011:6700"] }
+  algo-12: { <<: *algo, ports: ["8012:6700"] }
+  algo-13: { <<: *algo, ports: ["8013:6700"] }
+  algo-14: { <<: *algo, ports: ["8014:6700"] }
+  algo-15: { <<: *algo, ports: ["8015:6700"] }
+  algo-16: { <<: *algo, ports: ["8016:6700"] }
+  algo-17: { <<: *algo, ports: ["8017:6700"] }
+  algo-18: { <<: *algo, ports: ["8018:6700"] }
+  algo-19: { <<: *algo, ports: ["8019:6700"] }
+
+  # ── harness override: tell it to HTTP-call all 19 opponents ───────────────
+  harness:
+    environment:
+      OPPONENT_URLS: >-
+        http://algo-01:6700,http://algo-02:6700,http://algo-03:6700,
+        http://algo-04:6700,http://algo-05:6700,http://algo-06:6700,
+        http://algo-07:6700,http://algo-08:6700,http://algo-09:6700,
+        http://algo-10:6700,http://algo-11:6700,http://algo-12:6700,
+        http://algo-13:6700,http://algo-14:6700,http://algo-15:6700,
+        http://algo-16:6700,http://algo-17:6700,http://algo-18:6700,
+        http://algo-19:6700
+    depends_on:
+      algo-01: { condition: service_healthy }
+      algo-02: { condition: service_healthy }
+      algo-03: { condition: service_healthy }
+      algo-04: { condition: service_healthy }
+      algo-05: { condition: service_healthy }
+      algo-06: { condition: service_healthy }
+      algo-07: { condition: service_healthy }
+      algo-08: { condition: service_healthy }
+      algo-09: { condition: service_healthy }
+      algo-10: { condition: service_healthy }
+      algo-11: { condition: service_healthy }
+      algo-12: { condition: service_healthy }
+      algo-13: { condition: service_healthy }
+      algo-14: { condition: service_healthy }
+      algo-15: { condition: service_healthy }
+      algo-16: { condition: service_healthy }
+      algo-17: { condition: service_healthy }
+      algo-18: { condition: service_healthy }
+      algo-19: { condition: service_healthy }

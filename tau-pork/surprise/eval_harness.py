@@ -1,0 +1,216 @@
+"""Local eval harness — mirrors how the real competition scores you.
+
+This is the participant-facing twin of the official SURPRISE eval job. ONE
+process runs the whole thing: the real competition turn loop
+(`game_runner.GameRunner`) plus either **19 in-process opponents** (default) or
+**19 HTTP algo containers** (arena mode). The ONLY network call each turn in
+default mode is to YOUR agent — over real HTTP `POST /observe`, exactly like
+the live event.
+
+Default (random opponents):
+    you (player-0)  ◀──HTTP──  harness {engine + player-1..19 in-process RandomAgent}
+
+Arena mode (set OPPONENT_URLS):
+    you (player-0)  ◀──HTTP──  harness {engine}  ──HTTP──▶  algo-01..algo-19
+
+Run with docker compose:
+    # default:  docker compose up --build
+    # arena:    docker compose -f docker-compose.yml -f docker-compose.arena.yml up --build
+
+The scenario is FIXED so local runs are reproducible. MAX_TURNS, map size, and
+the 19-opponent format match the real competition — but the map SEED here is a
+local STAND-IN (67), NOT the competition seed. The real competition runs on a
+predetermined map that is NOT disclosed, so a local PASS shows your agent runs
+and survives on a representative map; it is not the exact competition map. Build
+an agent that generalises — do not overfit to seed 67.
+    GAME_SEED = 67 (stand-in)   MAX_TURNS = 300   map = 35 x 30
+Knobs:
+    PARTICIPANT_URL   where your server is          (default http://localhost:6700)
+    OPPONENT_URLS     comma-separated list of 19    (omit → in-process RandomAgent)
+                      HTTP opponent URLs for arena mode
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+
+import httpx
+
+from engine.actions import ActionPayload, payload_from_dict
+from game_runner import GameConfig, GameRunner, PlayerRegistration
+from schemas.observation import build_observation
+
+PARTICIPANT_ID = "player-0"
+NUM_OPPONENTS = 19
+
+# ── Fixed local scenario. MAX_TURNS / map / opponent count match the real eval;
+#    the seed is a STAND-IN (the real competition map is predetermined & undisclosed).
+GAME_SEED = 67  # local stand-in only — NOT the competition seed
+MAX_TURNS = 300
+MAP_WIDTH, MAP_HEIGHT = 35, 30
+RESPONSE_TIMEOUT = 10.0  # per-turn budget for your server, same as the live event
+
+
+def _make_opponent(pid: str):
+    from baseline_random import RandomAgent
+
+    return RandomAgent()
+
+
+class HttpActor:
+    """Drives the participant slot by calling its HTTP server. Returns None on
+    any failure (timeout / transport / malformed) so the turn becomes a no-op —
+    never raising into the loop. Mirrors the eval job's EndpointActor."""
+
+    def __init__(self, url: str, timeout: float) -> None:
+        self.url = url.rstrip("/")
+        self.timeout = timeout
+        self.calls = 0
+        self.errors = 0
+
+    async def decide(self, observation: dict) -> ActionPayload | None:
+        self.calls += 1
+        try:
+            async with httpx.AsyncClient() as client:
+                r = await client.post(
+                    f"{self.url}/observe", json=observation, timeout=self.timeout
+                )
+                r.raise_for_status()
+                return payload_from_dict(r.json())
+        except Exception as exc:  # noqa: BLE001
+            self.errors += 1
+            print(f"participant endpoint error (call {self.calls}): {exc}")
+            return None
+
+
+class HarnessRunner(GameRunner):
+    """Reuses the entire engine; overrides only the action-collection seam:
+    player-0 → HTTP to the participant, players 1..19 → in-process opponents."""
+
+    def __init__(self, registrations, config, actors: dict) -> None:
+        super().__init__(registrations, config)
+        self.actors = actors
+
+    async def _collect_actions(self, player_urls):  # type: ignore[override]
+        state = self.state
+        alive = [pid for pid in player_urls if state.players[pid].alive]
+
+        async def one(pid: str):
+            obs = build_observation(
+                state, pid, self.diplomacy, self.chat_log, self.config.max_turns
+            )
+            payload = await self.actors[pid].decide(obs)
+            if payload is None:
+                payload = ActionPayload(
+                    player_id=pid, turn_number=state.turn_number, actions=[]
+                )
+            return pid, payload
+
+        return dict(await asyncio.gather(*[one(pid) for pid in alive]))
+
+
+async def _wait_healthy(url: str, timeout: float = 120.0) -> None:
+    import time
+
+    url = url.rstrip("/")
+    deadline = time.monotonic() + timeout
+    async with httpx.AsyncClient() as client:
+        while time.monotonic() < deadline:
+            try:
+                if (await client.get(f"{url}/health", timeout=3.0)).status_code == 200:
+                    print(f"  healthy: {url}")
+                    return
+            except Exception:
+                pass
+            await asyncio.sleep(2.0)
+    raise SystemExit(
+        f"server at {url} never became healthy within {timeout:.0f}s\n"
+        "Make sure all containers started:  docker compose … up --build"
+    )
+
+
+def main() -> None:
+    url = os.environ.get("PARTICIPANT_URL", "http://localhost:6700")
+    opponent_urls_raw = os.environ.get("OPPONENT_URLS", "")
+
+    opp_ids = [f"player-{i}" for i in range(1, NUM_OPPONENTS + 1)]
+    regs = [PlayerRegistration(PARTICIPANT_ID, PARTICIPANT_ID, "http://participant")]
+    regs += [PlayerRegistration(pid, pid, "local://opponent") for pid in opp_ids]
+
+    actor = HttpActor(url, RESPONSE_TIMEOUT)
+    actors: dict = {PARTICIPANT_ID: actor}
+
+    # ── Arena mode: OPPONENT_URLS set → HTTP calls to 19 algo containers ──────
+    opp_urls: list[str] = []
+    if opponent_urls_raw:
+        opp_urls = [u.strip() for u in opponent_urls_raw.split(",") if u.strip()]
+        if len(opp_urls) != NUM_OPPONENTS:
+            print(
+                f"WARNING: OPPONENT_URLS has {len(opp_urls)} entries "
+                f"(expected {NUM_OPPONENTS}) — filling remaining with RandomAgent"
+            )
+        for pid, opp_url in zip(opp_ids, opp_urls):
+            actors[pid] = HttpActor(opp_url, RESPONSE_TIMEOUT)
+        # any remaining slots (should not happen) fall back to random
+        for pid in opp_ids[len(opp_urls):]:
+            actors[pid] = _make_opponent(pid)
+        arena_mode = True
+    else:
+        # ── Default mode: 19 in-process random opponents ──────────────────────
+        actors.update({pid: _make_opponent(pid) for pid in opp_ids})
+        arena_mode = False
+
+    config = GameConfig(
+        seed=GAME_SEED,
+        map_width=MAP_WIDTH,
+        map_height=MAP_HEIGHT,
+        max_turns=MAX_TURNS,
+        response_timeout=RESPONSE_TIMEOUT,
+    )
+
+    mode_label = (
+        f"arena — HTTP opponents ({len(opp_urls)} servers)"
+        if arena_mode
+        else "in-process RandomAgent × 19"
+    )
+    print(
+        f"harness: player-0 ({url}) vs {NUM_OPPONENTS} opponents [{mode_label}] | "
+        f"seed={GAME_SEED} {MAP_WIDTH}×{MAP_HEIGHT} turns={MAX_TURNS}"
+    )
+
+    # ── Wait for all HTTP endpoints in parallel ────────────────────────────────
+    async def _wait_all() -> None:
+        targets = [url] + opp_urls  # participant + any HTTP opponents
+        if len(targets) > 1:
+            print(f"waiting for {len(targets)} HTTP servers to become healthy …")
+        await asyncio.gather(*[_wait_healthy(t) for t in targets])
+
+    asyncio.run(_wait_all())
+
+    runner = HarnessRunner(regs, config, actors)
+    runner.initialise()
+    asyncio.run(runner.run())
+
+    alive = bool(runner.state.players[PARTICIPANT_ID].alive)
+    turns = runner.state.turn_number
+
+    print("\n" + "=" * 60)
+    print(f"  RESULT: {'🏆 PASS — player-0 SURVIVED' if alive else '💀 FAIL — player-0 eliminated'}")
+    print(f"  player-0 alive: {alive}  (turn {turns}/{config.max_turns})")
+    print(f"  your endpoint:  {actor.calls} calls, {actor.errors} errors/timeouts")
+
+    if arena_mode:
+        n_alive = sum(1 for pid in opp_ids if runner.state.players[pid].alive)
+        print(f"\n  Opponents (HTTP) — {n_alive}/{NUM_OPPONENTS} still alive:")
+        for pid, opp_url in zip(opp_ids, opp_urls):
+            a = actors[pid]
+            status = "ALIVE" if runner.state.players[pid].alive else "dead "
+            errs = f"{a.errors}/{a.calls} err" if isinstance(a, HttpActor) else "in-proc"
+            print(f"    {pid}  [{status}]  {errs}  ({opp_url})")
+
+    print("=" * 60)
+
+
+if __name__ == "__main__":
+    main()
