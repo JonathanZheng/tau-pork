@@ -57,10 +57,14 @@ _NUM_TEAMS          = 6
 _BOMBS_TO_KILL_BASE = 5
 
 _WALL_BOMB_MIN_BOMBS  = 5   # supply gate for general wall shortcuts
-_WALL_BOMB_NEAR_BASE  = 1   # only 1 bomb needed when clearing base-adjacent wall
-_WALL_TO_BASE_NEAR    = 3   # search for destructibles within this Chebyshev of base
+_WALL_BOMB_NEAR_BASE  = 5   # near-base wall bombs also need full supply (was 1 — caused
+                            # the early bomb-dump: 3 starting bombs passed the old gate)
+_WALL_TO_BASE_NEAR    = 2   # search for destructibles within this Chebyshev of base
 _WALL_TO_BASE_DETOUR  = 2   # general: bomb when detour >= 2 extra steps
-# Near-base: detour threshold = 0 (bomb any blocking wall regardless of route length)
+# Near-base detour threshold = 1: require >= 1 real destructible on the route
+# (never bomb when a clear walls-respecting path already exists).
+
+_EARLY_GAME_STEPS     = 50  # before this step, conserve bombs: P3B/P3C only fire if stuck
 
 _TILE_REWARD_RESOURCE = 2.0
 _TILE_REWARD_MISSION  = 5.0
@@ -79,7 +83,9 @@ _BASE_PIVOT_MIN_STEP  = 50
 _INIT_BASE_DISTANCE_GAP = 4
 _DETOUR_ENEMY_PENALTY = 0.5
 
-_SANDWICH_RADIUS      = 2   # enemy within this Chebyshev counts for sandwich check
+_SANDWICH_RADIUS      = 1   # enemy within this Chebyshev counts for sandwich check
+                            # (was 2 — tripped constantly early in 6-team spawns and
+                            #  detoured the bot away from farm tiles)
 
 _OBS_DTYPES: dict[str, type] = {
     "agent_viewcone":  np.float32,
@@ -301,7 +307,7 @@ class AEManager:
         kill_action = None
         if not late_game:
             kill_action = self._maybe_bomb_enemy(
-                agent_pos, team_bombs, raw_mask, current_enemies
+                agent_pos, team_bombs, raw_mask, current_enemies, step, movement_stuck
             )
         elif team_bombs > 0 and raw_mask[PLACE_BOMB] and current_enemies:
             blast = self._blast_cells_from(agent_pos)
@@ -320,7 +326,8 @@ class AEManager:
 
         # ── Phase 3C — anti-blocker bomb ──────────────────────────────────────
         blocker_action = self._maybe_bomb_blocker(
-            agent_pos, agent_dir, team_bombs, raw_mask, current_enemies, movement_stuck
+            agent_pos, agent_dir, team_bombs, raw_mask, current_enemies,
+            movement_stuck, step
         )
         if blocker_action is not None:
             final = self._dodge_override(agent_pos, agent_dir, blocker_action, raw_mask, current_enemies)
@@ -774,8 +781,13 @@ class AEManager:
     # Phase 3B — opportunistic enemy kill
     # ─────────────────────────────────────────────────────────────────────────
 
-    def _maybe_bomb_enemy(self, agent_pos, team_bombs, raw_mask, current_enemies):
+    def _maybe_bomb_enemy(self, agent_pos, team_bombs, raw_mask, current_enemies,
+                          step=999, movement_stuck=False):
         if team_bombs <= 0 or not raw_mask[PLACE_BOMB]:
+            return None
+        # Conserve bombs in the opening: an early kill is low-value and every
+        # bomb spent now is one not available to start a base at step ~50.
+        if step < _EARLY_GAME_STEPS and not movement_stuck:
             return None
         blast = self._blast_cells_from(agent_pos)
         for ex, ey in current_enemies:
@@ -796,8 +808,12 @@ class AEManager:
     # ─────────────────────────────────────────────────────────────────────────
 
     def _maybe_bomb_blocker(self, agent_pos, agent_dir, team_bombs, raw_mask,
-                            current_enemies, movement_stuck):
+                            current_enemies, movement_stuck, step=999):
         if team_bombs <= 0 or not raw_mask[PLACE_BOMB]:
+            return None
+        # Conserve bombs in the opening: don't burn a bomb breaking an adjacent
+        # enemy unless we're actually stuck. (Top bots all gate P3C off pre-50.)
+        if step < _EARLY_GAME_STEPS and not movement_stuck:
             return None
         ax, ay = agent_pos
         for ex, ey in current_enemies:
@@ -874,8 +890,10 @@ class AEManager:
                 agent_pos, current_enemies or [], base_threats or [], team_bombs, step,
             )
 
-        if burst_mode or team_bombs >= 5:
-            budget = 0
+        if burst_mode:
+            budget = 0          # true beeline to dump on a base already in range
+        elif team_bombs >= 5:
+            budget = 1          # gptv2 ladder: still scoop on-corridor tiles
         elif team_bombs == 0:
             budget = _ZERO_BOMB_FARM_BUDGET
         elif team_bombs <= 2:
@@ -1083,8 +1101,10 @@ class AEManager:
         if team_bombs < min_bombs:
             return None
 
-        # Far: don't stack (respect existing in-flight bomb bookkeeping)
-        if not near_base and self._bomb_step >= 0:
+        # Anti-stack gate for ALL cases: never re-fire PLACE_BOMB at walls on
+        # consecutive steps while a bomb is already in flight (this is what let
+        # the opening dump all 3 starting bombs).
+        if self._bomb_step >= 0:
             return None
 
         through = self._astar_through_destr(agent_pos, base)
@@ -1092,7 +1112,9 @@ class AEManager:
             return None
         through_dist = len(through) - 1
 
-        detour_threshold = 0 if near_base else _WALL_TO_BASE_DETOUR
+        # Near-base requires >= 1 real destructible on the route (never bomb a
+        # route that's already clear); far-base keeps the larger detour gate.
+        detour_threshold = 1 if near_base else _WALL_TO_BASE_DETOUR
         normal = self.bsm.astar(agent_pos, base)
         if normal is not None and (len(normal) - 1) - through_dist < detour_threshold:
             return None
