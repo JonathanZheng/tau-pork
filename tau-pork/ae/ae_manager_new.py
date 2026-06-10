@@ -159,8 +159,8 @@ class AEManager:
         # Current attack target (picked in Phase 0, advanced when destroyed).
         self.target_base: tuple[int, int] | None = None
 
-        # Bombs active on each known base; stop stacking when ≥ _BOMBS_TO_KILL_BASE.
-        self._base_bombs_active: list[tuple[tuple[int, int], int]] = []
+        # Bombs landed on each known base; stop stacking when ≥ _BOMBS_TO_KILL_BASE.
+        self._base_bomb_counts: dict[tuple[int, int], int] = {}
 
         # Enemy identity tracking — per-enemy last movement vector for kill gate.
         self._prev_enemy_positions: set[tuple[int, int]] = set()
@@ -356,9 +356,10 @@ class AEManager:
         if bomb_action is not None:
             final = self._dodge_override(agent_pos, agent_dir, bomb_action, raw_mask, current_enemies)
             if final == PLACE_BOMB:
+                self._base_bomb_counts[base_to_count] = (
+                    self._base_bomb_counts.get(base_to_count, 0) + 1
+                )
                 self._record_bomb(agent_pos, step)
-                if base_to_count is not None:
-                    self._base_bombs_active.append((base_to_count, step + _BOMB_TIMER + 1))
             phase = "P3A" if final == PLACE_BOMB else "P3A->dodge"
             return self._finalize(agent_pos, final, current_enemies, phase)
 
@@ -407,10 +408,6 @@ class AEManager:
             if wall_action is None and not burst_mode:
                 wall_action = self._maybe_wall_bomb(
                     agent_pos, agent_dir, target, team_bombs, raw_mask
-                )
-            if wall_action is None and not burst_mode:
-                wall_action = self._maybe_bomb_wall_for_farm(
-                    agent_pos, target, team_bombs, raw_mask
                 )
         if wall_action is not None:
             final = self._dodge_override(agent_pos, agent_dir, wall_action, raw_mask, current_enemies)
@@ -820,7 +817,7 @@ class AEManager:
                 continue
             if agent_pos != base and not (base in self._blast_cells_from(agent_pos)):
                 continue
-            hits = sum(1 for b, _ in getattr(self, "_base_bombs_active", []) if b == base)
+            hits = self._base_bomb_counts.get(base, 0)
             if hits >= _BOMBS_TO_KILL_BASE:
                 continue
             return PLACE_BOMB, base
@@ -848,7 +845,7 @@ class AEManager:
             vec = self.last_vectors.get((ex, ey))
             min_safe = self._enemy_min_safe_dist((ex, ey), blast, vec)
 
-            if team_bombs >= 3:
+            if team_bombs >= 5:
                 # High supply: bomb even if enemy can JUST escape playing perfectly.
                 if min_safe >= _BOMB_TIMER:
                     return PLACE_BOMB
@@ -856,54 +853,6 @@ class AEManager:
                 # Low supply: only when enemy strictly cannot reach safety in time.
                 if min_safe > _BOMB_TIMER:
                     return PLACE_BOMB
-        return None
-
-    def _maybe_bomb_wall_for_farm(
-        self,
-        agent_pos: tuple[int, int],
-        target: tuple[int, int] | None,
-        team_bombs: int,
-        raw_mask: np.ndarray,
-    ) -> int | None:
-        """Actively bomb walls blocking missions or resources to farm faster."""
-        if (team_bombs < _WALL_BOMB_MIN_BOMBS
-                or not raw_mask[PLACE_BOMB]
-                or target is None
-                or self._bomb_step >= 0):
-            return None
-            
-        if target not in self.bsm.known_missions and target not in self.bsm.known_resources:
-            return None
-
-        # Need a through-wall route to the target
-        through = self._astar_through_destr(agent_pos, target)
-        if not through or len(through) < 2:
-            return None
-        through_dist = len(through) - 1
-
-        normal = self.bsm.astar(agent_pos, target)
-        # If normal path is blocked, or > 4 steps longer than through-wall
-        if normal is not None and (len(normal) - 1) - through_dist < 4:
-            return None
-
-        nx, ny = through[1]
-        ax, ay = agent_pos
-        dx, dy = nx - ax, ny - ay
-        d_step = _DIR_TO_D.get((dx, dy))
-        if d_step is None:
-            return None
-            
-        # Check if there is a destructible in blast range in this direction
-        cx, cy = ax, ay
-        for _ in range(_BLAST_RADIUS):
-            if not (0 <= cx < _GRID_SIZE and 0 <= cy < _GRID_SIZE):
-                break
-            if self.bsm.walls_known[cx, cy, d_step] and self.bsm.walls_present[cx, cy, d_step]:
-                if self.bsm.walls_destr[cx, cy, d_step]:
-                    return PLACE_BOMB
-                break
-            cx += dx; cy += dy
-            
         return None
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -1631,7 +1580,7 @@ class AEManager:
         else:
             base_dist, base_dx, base_dy = -1, 0, 0
         target_base_hits = (
-            sum(1 for b, _ in getattr(self, "_base_bombs_active", []) if b == self.target_base)
+            self._base_bomb_counts.get(self.target_base, 0)
             if self.target_base else 0
         )
 
@@ -2011,7 +1960,7 @@ class AEManager:
             if bsm.tile_seen_step[bx2, by2] == step and base not in seen_as_base:
                 self.known_enemy_bases.discard(base)
                 self._predicted_bases.discard(base)
-                self._base_bombs_active = [(b, exp) for b, exp in getattr(self, "_base_bombs_active", []) if b != base]
+                self._base_bomb_counts.pop(base, None)
 
     # ─────────────────────────────────────────────────────────────────────────
     # Observation reconstruction (JSON lists → numpy arrays)
