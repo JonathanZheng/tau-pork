@@ -195,21 +195,48 @@ def main() -> None:
     alive = bool(runner.state.players[PARTICIPANT_ID].alive)
     turns = runner.state.turn_number
 
+    # ── find overall winner ────────────────────────────────────────────────────
+    all_ids = [PARTICIPANT_ID] + opp_ids
+    survivors = [pid for pid in all_ids if runner.state.players[pid].alive]
+
     print("\n" + "=" * 60)
-    print(f"  RESULT: {'🏆 PASS — player-0 SURVIVED' if alive else '💀 FAIL — player-0 eliminated'}")
-    print(f"  player-0 alive: {alive}  (turn {turns}/{config.max_turns})")
-    print(f"  your endpoint:  {actor.calls} calls, {actor.errors} errors/timeouts")
+    if len(survivors) == 1:
+        winner = survivors[0]
+        label = "🏆  LAST ONE STANDING"
+        tag   = "  ← YOU!" if winner == PARTICIPANT_ID else ""
+        print(f"  {label}: {winner}{tag}")
+    elif len(survivors) == 0:
+        print("  💀  ALL ELIMINATED — mutual destruction at turn", turns)
+    else:
+        # turn limit: multiple survivors
+        flag  = "🏆" if PARTICIPANT_ID in survivors else "💀"
+        names = ", ".join(survivors)
+        print(f"  {flag}  TURN LIMIT — survivors: {names}")
+    print(f"  ended at turn {turns}/{config.max_turns}")
+    print()
 
     if arena_mode:
-        n_alive = sum(1 for pid in opp_ids if runner.state.players[pid].alive)
-        print(f"\n  Opponents (HTTP) — {n_alive}/{NUM_OPPONENTS} still alive:")
+        print(f"  {'ID':<12} {'status':<8} {'errors/calls':>12}")
+        print(f"  {'-'*12} {'-'*8} {'-'*12}")
+        # participant row first
+        p0_status = "ALIVE 🏆" if alive else "dead"
+        print(f"  {PARTICIPANT_ID:<12} {p0_status:<8} {actor.errors}/{actor.calls}")
         for pid, opp_url in zip(opp_ids, opp_urls):
             a = actors[pid]
-            status = "ALIVE" if runner.state.players[pid].alive else "dead "
-            errs = f"{a.errors}/{a.calls} err" if isinstance(a, HttpActor) else "in-proc"
-            print(f"    {pid}  [{status}]  {errs}  ({opp_url})")
+            p_alive = runner.state.players[pid].alive
+            status = "ALIVE" if p_alive else "dead"
+            errs   = f"{a.errors}/{a.calls}" if isinstance(a, HttpActor) else "in-proc"
+            print(f"  {pid:<12} {status:<8} {errs:>12}")
+    else:
+        p0_status = "PASS — SURVIVED" if alive else "FAIL — eliminated"
+        print(f"  player-0: {p0_status}")
+        print(f"  endpoint: {actor.calls} calls, {actor.errors} errors/timeouts")
 
     print("=" * 60)
+
+    # exit 0 only if player-0 is the sole survivor; non-zero otherwise
+    # (useful for scripting: `docker compose … ; echo "exit $?"`)
+    raise SystemExit(0 if (len(survivors) == 1 and survivors[0] == PARTICIPANT_ID) else 1)
 
 
 if __name__ == "__main__":
