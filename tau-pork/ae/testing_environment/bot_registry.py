@@ -23,11 +23,12 @@ from ae_manager_opus import AEManager as AEManagerOpus
 from ae_manager_gpt import AEManager as AEManagerGpt
 from ae_manager_gptv1 import AEManager as AEManagerGptV1
 from ae_manager_gptv2 import AEManager as AEManagerGptV2
+from ae_manager_final import AEManager as AEManagerFinal
 
 
 BOT_KINDS = [
     "claude", "claudev1", "claudev3", "claudev4", "newer", "gemini", "fall", "f23", "best", "bestv1", "bestv2", "bestv3", "defend" ,
-    "opus", "gpt", "gptv1", "gptv2"
+    "opus", "gpt", "gptv1", "gptv2", "final"
 ]
 
 # options: "newer", "fall", "f23"
@@ -68,6 +69,8 @@ def make_bot(kind: str, num_teams: int = 6):
         return AEManagerGptV2(num_teams=num_teams)
     if kind == "opus":
         return AEManagerOpus(num_teams=num_teams)
+    if kind == "final":
+        return AEManagerFinal(num_teams=num_teams)
     raise ValueError(f"unknown bot kind: {kind!r}")
 
 
