@@ -1,23 +1,35 @@
 """
-tau-pork algo agent — TIL-26 Surprise v5
+tau-pork algo agent — TIL-26 Surprise v6  "Hydra"
 Deterministic, no API key required.
 
-Counter-meta strategy:
-  DOS SHIELD : Strip global_chat / private_chat before any processing — immune
-               to the chat context-bomb OOM attack other bots will use.
-  ECONOMY    : Construction-first; 4 Mines → Barracks → Factory → Airbase.
-               Rich-resource tiles get priority for Mines and Bases.
-  UNITS      : Infantry spam early.  Factory: Tank + Artillery alternating.
-               Airbase: Fighters (hp=250, mv=3, ar=2 — kites Infantry for free)
-               + 2 Bombers for Base assassination (×4 vs buildings).
-  COMBAT     : Kill-focus — all units target the weakest visible player.
-               Artillery: flees if enemy within distance 2 (only 50 HP!);
-               holds when in safe range (2-3) and fires splash-optimised.
-               Enemy Artillery killed first (50 HP = 1-2 hits to remove threat).
-  DIPLOMACY  : Accept incoming peace proposals until T120 (reduce early fronts
-               while economy builds up). Break ALL treaties at T194 so they
-               expire T199 — one full turn of free attack before rivals'
-               T200-coded responses can fire.
+Designed to be the LAST BASE STANDING in a 20-player FFA by countering every
+rival archetype we've scouted:
+
+  vs CHAT-INJECTION bots ("Oppenheimer"):  we strip global_chat/private_chat on
+      entry, so their SendChatAction prompt-injection payloads hit nothing and
+      only waste their own turn budget. (DoS shield.)
+
+  vs ECONOMY-SNOWBALL bots (8 mines / 6 bases / 20+ artillery):  we out-expand
+      on bases (each Base is BOTH income AND a life — elimination needs ALL your
+      bases dead) and we convert a winning economy into KILLS with no-overkill
+      focus-fire + bomber base-snipes, instead of stalling to the turn limit as
+      a co-survivor.
+
+  vs RUSH bots (turn-1 double-mine → infantry A* to your base):  we turtle behind
+      an Artillery screen while the FFA scrum trades everyone else down, then go
+      aggressive after the treaty cutoff (T200) to finish weakened survivors.
+
+Engine facts this build is tuned to (verified against the real engine):
+  * Attacks resolve SIMULTANEOUSLY and BEFORE moves → a unit may attack AND move
+    in the same turn (shoot-and-scoot is free); and overkill is wasted, so we
+    damage-budget to spread fire across as many kills as possible per turn.
+  * Artillery: range 3, 60 power, splash radius 1 @ 50% (=30) hitting EVERYONE in
+    the ring incl. our own units; only 50 HP → screen it, hold at range, flee if
+    crowded.
+  * Bomber: 50 power x4 vs buildings (=200) → 2 Bombers one-shot a 300-HP Base.
+  * Base/Mine on a rich_resource tile yields a flat 50 gold/turn (vs 10/20).
+  * Elimination = owning 0 Bases. Spread, redundant bases = near-unkillable.
+  * All treaties void at T200; break at T194 → expire T199 (one free turn).
 """
 
 from __future__ import annotations
@@ -29,60 +41,70 @@ from engine.actions import (
     AttackAction,
     BreakTreatyAction,
     ConstructBuildingAction,
+    HoldAction,
     MoveAction,
     ProduceUnitAction,
+    ProposeTreatyAction,
     RespondTreatyAction,
 )
 from engine.constants import BUILDING_STATS, UNIT_STATS
 from engine.hex_grid import HexCoord, HexGrid
 
-# ── tunables ──────────────────────────────────────────────────────────────────
-_MINE_TARGET         = 4    # build up to this many Mines
-_FACTORY_TURN        = 30   # earliest turn to build Factory
-_AIRBASE_TURN        = 80   # build Airbase once income is stable
-_SECOND_BASE_GOLD    = 800  # build a 2nd Base when we have this much surplus gold
-_SECOND_BASE_TURN    = 60   # don't try 2nd Base until this turn
-_DEFEND_RADIUS       = 5    # rally home if enemy within this distance of our Base
-_ACCEPT_UNTIL        = 120  # stop accepting new peace proposals after this turn
-_BREAK_TREATIES_TURN = 194  # break treaties → expire T199, 1 turn before T200 cutoff
+# ── economy targets ───────────────────────────────────────────────────────────
+_MINE_TARGET      = 6     # max Mines (rich-preferred — 50g/turn on rich)
+_FACTORY_TURN     = 35    # earliest Factory (needs >=2 Mines income)
+_FACTORY2_TURN    = 90    # 2nd Factory once economy is fat
+_AIRBASE_TURN     = 100   # Airbase for the endgame Bomber snipe squad
+# ── army caps (kept finite so decide() stays well inside the 10s budget) ──────
+_SCOUT_TARGET     = 2     # vision; refreshed if lost
+_ARTY_CAP         = 10    # main DPS — glass cannon, screened by Infantry/Tanks
+_BOMBER_TARGET    = 3     # base-snipe squad (2 one-shot a Base)
+_MEDIC_PER_INF    = 6     # 1 Medic per this many Infantry (heal 20/turn)
+_ARMY_SOFTCAP     = 80    # stop infantry spam beyond this (latency guard)
+_ARMY_HARDCAP     = 100   # stop ALL unit production beyond this (latency guard)
+# ── posture ───────────────────────────────────────────────────────────────────
+_DEFEND_RADIUS    = 6     # an enemy within this of a Base = "threatened"
+_AGGRO_TURN       = 180   # before this: turtle near bases; after: hunt bases
+_PROPOSE_PEACE_TO = 160   # proactively offer peace to met players until this turn
+_BREAK_TREATIES   = 194   # break all treaties → expire T199 (1 turn before cutoff)
+# ── combat constants (mirror engine) ──────────────────────────────────────────
+_ELEV_MULT        = 1.25
+_BOMBER_BLD_MULT  = 4
+_SPLASH_RATIO     = 0.5
+_BUILD_TYPES      = set(BUILDING_STATS)
 
 
 class AlgoAgent(PlayerAgent):
     def __init__(self) -> None:
         super().__init__()
-        # Persistent terrain memory — grows every turn as fog clears.
-        # Used for rich-tile targeting even when not in current vision.
-        self._terrain_memory: dict[tuple[int, int], str] = {}
+        # Persistent terrain memory — grows as fog clears; used for rich-tile
+        # targeting (Mines/Bases) and difficult-terrain pathing even out of vision.
+        self._terrain: dict[tuple[int, int], str] = {}
 
     async def decide(self, obs: dict) -> ActionPayload:
         pid  = obs.get("player_id", "unknown")
         turn = obs.get("turn_number", 0)
         try:
             return await self._decide_inner(obs)
-        except Exception as exc:
+        except Exception as exc:  # never crash a turn
             import traceback
             print(f"[tau-pork] FATAL turn {turn}: {exc}", file=sys.stderr)
             traceback.print_exc(file=sys.stderr)
             return ActionPayload(player_id=pid, turn_number=turn, actions=[])
 
+    # ──────────────────────────────────────────────────────────────────────────
+
     async def _decide_inner(self, obs: dict) -> ActionPayload:
-        # ══════════════════════════════════════════════════════════════════════
-        # ANTI-DoS: strip chat payloads FIRST before allocating any Python
-        # objects from them.  Other bots that parse full chat will OOM/timeout.
-        # ══════════════════════════════════════════════════════════════════════
-        obs.pop("global_chat",  None)
+        # ANTI-DoS: drop chat before allocating anything from it.
+        obs.pop("global_chat", None)
         obs.pop("private_chat", None)
 
         pid       = obs["player_id"]
         turn      = obs.get("turn_number", 0)
-        max_turns = obs.get("max_turns", 300)
         gold      = obs.get("resources", {}).get("gold", 0)
         grid      = HexGrid(obs.get("map_width", 35), obs.get("map_height", 30))
 
-        # phase (scaled to actual game length — works for both 50-turn eval and 300-turn comp)
-        phase_frac = turn / max(max_turns, 1)
-
-        # ── parse visible tiles ───────────────────────────────────────────────
+        # ── parse vision ──────────────────────────────────────────────────────
         own_units:       list[dict] = []
         own_buildings:   list[dict] = []
         enemy_units:     list[dict] = []
@@ -92,21 +114,21 @@ class AlgoAgent(PlayerAgent):
 
         for tile in obs.get("visible_tiles", []):
             tq, tr = int(tile["q"]), int(tile["r"])
-            tname = tile.get("terrain", "normal")
+            tname  = tile.get("terrain", "normal")
             terrain[(tq, tr)] = tname
-            self._terrain_memory[(tq, tr)] = tname   # persist across turns
+            self._terrain[(tq, tr)] = tname
             for e in tile.get("entities", []):
                 eq, er = int(e["q"]), int(e["r"])
                 occupied.add((eq, er))
                 is_own  = e.get("owner_id") == pid
-                is_bldg = e.get("type") in BUILDING_STATS
+                is_bldg = e.get("type") in _BUILD_TYPES
                 if is_own:
                     (own_buildings if is_bldg else own_units).append(e)
                 else:
                     (enemy_buildings if is_bldg else enemy_units).append(e)
 
         # ── diplomacy state ───────────────────────────────────────────────────
-        peace_set: set[str] = {
+        peace_set = {
             t.get("partner_id", "")
             for t in obs.get("treaties", [])
             if t.get("treaty_type") == "peace" and t.get("partner_id")
@@ -116,279 +138,365 @@ class AlgoAgent(PlayerAgent):
         hostile_all       = hostile_units + hostile_buildings
 
         # ── own infrastructure ────────────────────────────────────────────────
-        own_base = next(
-            (b for b in own_buildings if b["type"] == "Base" and b.get("is_complete", True)),
-            next((b for b in own_buildings if b["type"] == "Base"), None),
+        own_bases   = [b for b in own_buildings if b["type"] == "Base"]
+        own_base    = next(
+            (b for b in own_bases if b.get("is_complete", True)),
+            own_bases[0] if own_bases else None,
         )
-        own_base_coord = HexCoord(int(own_base["q"]), int(own_base["r"])) if own_base else None
+        base_coords = [HexCoord(int(b["q"]), int(b["r"])) for b in own_bases]
+        complete_b  = [b for b in own_buildings if b.get("is_complete", True)]
+        mines       = [b for b in own_buildings if b["type"] == "Mine"]
+        barracks_l  = [b for b in own_buildings if b["type"] == "Barracks"]
+        factory_l   = [b for b in own_buildings if b["type"] == "Factory"]
+        airbase_l   = [b for b in own_buildings if b["type"] == "Airbase"]
 
-        mines      = [b for b in own_buildings if b["type"] == "Mine"]
-        barracks_l = [b for b in own_buildings if b["type"] == "Barracks"]
-        factory_l  = [b for b in own_buildings if b["type"] == "Factory"]
-        airbase_l  = [b for b in own_buildings if b["type"] == "Airbase"]
-        complete_b = [b for b in own_buildings if b.get("is_complete", True)]
-
-        # ── kill focus: weakest visible enemy player ──────────────────────────
-        player_strength: dict[str, int] = {}
+        # ── kill-focus: the weakest visible enemy PLAYER (total HP) ───────────
+        strength: dict[str, int] = {}
         for e in hostile_all:
             oid = e.get("owner_id", "")
             if oid:
-                player_strength[oid] = player_strength.get(oid, 0) + int(e.get("hp", 100))
-
-        kill_target = (
-            min(player_strength, key=player_strength.get)
-            if player_strength else None
+                strength[oid] = strength.get(oid, 0) + int(e.get("hp", 100))
+        kill_target = min(strength, key=strength.get) if strength else None
+        kill_ents   = [e for e in hostile_all if e.get("owner_id") == kill_target] if kill_target else []
+        # weakest enemy Base anywhere visible (bomber snipe target)
+        snipe_base = min(
+            (e for e in hostile_buildings if e.get("type") == "Base"),
+            key=lambda e: int(e.get("hp", 300)), default=None,
         )
-        kill_ents = (
-            [e for e in hostile_all if e.get("owner_id") == kill_target]
-            if kill_target else []
-        )
-
-        # ── own unit composition ──────────────────────────────────────────────
-        own_bomber_count  = sum(1 for u in own_units if u.get("type") == "Bomber")
 
         actions: list = []
 
-        # ══════════════════════════════════════════════════════════════════════
-        # 1. DIPLOMACY
-        # ══════════════════════════════════════════════════════════════════════
-        # Accept incoming proposals until T120 — reduces fronts while building.
-        if turn <= _ACCEPT_UNTIL:
-            for prop in obs.get("incoming_treaty_proposals", []):
-                if prop.get("treaty_type") == "peace":
-                    proposer = prop.get("proposer_id") or prop.get("proposing_player_id")
-                    if proposer:
-                        actions.append(RespondTreatyAction(
-                            proposing_player_id=proposer,
-                            treaty_type="peace",
-                            accept=True,
-                        ))
-
-        # T194: break ALL treaties.  5-turn delay → expires T199.
-        # Rivals programmed for T200 response won't retaliate on T199.
-        if turn == _BREAK_TREATIES_TURN:
+        # ══ 1. DIPLOMACY ══════════════════════════════════════════════════════
+        # Accept every incoming peace offer (snowball unmolested while the rest
+        # of the FFA trades itself down).
+        for prop in obs.get("incoming_treaty_proposals", []):
+            if prop.get("treaty_type") == "peace":
+                proposer = prop.get("proposer_id") or prop.get("proposing_player_id")
+                if proposer:
+                    actions.append(RespondTreatyAction(
+                        proposing_player_id=proposer, treaty_type="peace", accept=True))
+        # Proactively offer peace to players we've MET but aren't allied with yet
+        # (reduces early fronts). Safe: the zero-action net below guarantees we
+        # never submit an empty payload even if everyone is at peace.
+        if turn < _PROPOSE_PEACE_TO:
+            allied = {t.get("partner_id") for t in obs.get("treaties", [])}
+            pending = {p.get("proposer_id") for p in obs.get("incoming_treaty_proposals", [])}
+            for kp in obs.get("known_players", []):
+                if kp and kp != pid and kp not in allied and kp not in pending:
+                    actions.append(ProposeTreatyAction(target_player_id=kp, treaty_type="peace"))
+        # T194: break all treaties → expire T199, one free turn before the T200 cutoff.
+        if turn == _BREAK_TREATIES:
             for t in obs.get("treaties", []):
                 partner = t.get("partner_id")
                 if partner:
                     actions.append(BreakTreatyAction(partner_player_id=partner))
 
-        # ══════════════════════════════════════════════════════════════════════
-        # 2. CONSTRUCTION (before production so gold isn't eaten by Infantry)
-        # ══════════════════════════════════════════════════════════════════════
-        for want in _build_queue(turn, len(mines), len(barracks_l),
-                                 len(factory_l), len(airbase_l)):
+        # ══ 2. ECONOMY ════════════════════════════════════════════════════════
+        # Order: CORE tech (unlocks units) → BASES (survival + income) → EXTRA
+        # economy (surplus). Bases run before extra mines so the life-insurance
+        # fund is never starved by optional income buildings.
+        counts_b = (len(mines), len(barracks_l), len(factory_l), len(airbase_l))
+        gold = self._build_infra(
+            actions, grid, turn, gold, complete_b, occupied,
+            _core_infra_queue(turn, *counts_b))
+        # Multi-base expansion: each Base is a life + income. Spread them out so
+        # no single army can snipe them together.
+        gold = self._expand_bases(
+            actions, grid, turn, gold, own_bases, complete_b, base_coords, occupied)
+        gold = self._build_infra(
+            actions, grid, turn, gold, complete_b, occupied,
+            _extra_infra_queue(turn, *counts_b))
+
+        # ══ 3. PRODUCTION (leftover gold; reserve protects the base fund) ═════
+        self._produce(actions, grid, turn, gold, complete_b, own_units,
+                      len(own_bases), occupied)
+
+        # ══ 4. COMBAT — no-overkill focus fire + posture-aware movement ═══════
+        self._command_units(
+            actions, grid, turn, own_units, hostile_all, kill_ents,
+            base_coords, snipe_base, terrain, occupied)
+
+        # ── zero-action safety net: NEVER submit an empty payload (an empty turn
+        #    is scored as an "errored" turn by the eval). Hold a unit if idle.
+        if not actions and own_units:
+            actions.append(HoldAction(unit_id=own_units[0]["id"]))
+
+        return ActionPayload(player_id=pid, turn_number=turn, actions=actions)
+
+    # ── economy: infrastructure ────────────────────────────────────────────────
+
+    def _build_infra(self, actions, grid, turn, gold, complete_b, occupied,
+                     queue) -> int:
+        """Greedily build a given economy/tech wishlist this turn (multiple builds
+        allowed). Returns remaining gold."""
+        for want in queue:
             cost = BUILDING_STATS[want].gold_cost
             if gold < cost:
-                continue   # can't afford; try next priority in queue
-            spot = _best_build_spot(grid, want, complete_b,
-                                    self._terrain_memory, occupied)
+                continue
+            spot = _best_build_spot(grid, want, complete_b, self._terrain, occupied)
             if spot:
                 actions.append(ConstructBuildingAction(
-                    building_type=want, coord=HexCoord(*spot),
-                ))
+                    building_type=want, coord=HexCoord(*spot)))
                 occupied.add(spot)
                 gold -= cost
-            break  # one construction per turn
+        return gold
 
-        # Opportunistic 2nd Base on rich tile once stable.
-        if (turn >= _SECOND_BASE_TURN and gold >= _SECOND_BASE_GOLD
-                and sum(1 for b in own_buildings if b["type"] == "Base") < 2):
-            cost2 = BUILDING_STATS["Base"].gold_cost
-            if gold >= cost2:
-                spot2 = _best_base_expansion(grid, own_base_coord,
-                                             self._terrain_memory, occupied)
-                if spot2:
-                    actions.append(ConstructBuildingAction(
-                        building_type="Base", coord=HexCoord(*spot2),
-                    ))
-                    occupied.add(spot2)
-                    gold -= cost2
+    # ── economy: base expansion ─────────────────────────────────────────────────
 
-        # ══════════════════════════════════════════════════════════════════════
-        # 3. UNIT PRODUCTION (leftover gold after construction)
-        # ══════════════════════════════════════════════════════════════════════
+    def _expand_bases(self, actions, grid, turn, gold, own_bases, complete_b,
+                      base_coords, occupied) -> int:
+        """Build Bases toward the turn-scaled target. Spread out (>=4 from any
+        existing Base) on rich/elevated visible tiles."""
+        target = _base_target(turn)
+        cost = BUILDING_STATS["Base"].gold_cost
+        # Keep a small buffer so we don't bankrupt unit upkeep on the same turn.
+        while len(own_bases) < target and gold >= cost + 50:
+            spot = _best_base_spot(grid, base_coords, self._terrain, occupied)
+            if not spot:
+                break
+            actions.append(ConstructBuildingAction(
+                building_type="Base", coord=HexCoord(*spot)))
+            occupied.add(spot)
+            gold -= cost
+            bc = HexCoord(*spot)
+            base_coords.append(bc)
+            own_bases.append({"type": "Base", "q": spot[0], "r": spot[1]})
+        return gold
+
+    # ── production ──────────────────────────────────────────────────────────────
+
+    def _produce(self, actions, grid, turn, gold, complete_b, own_units,
+                 n_bases, occupied) -> None:
+        counts: dict[str, int] = {}
+        for u in own_units:
+            counts[u["type"]] = counts.get(u["type"], 0) + 1
+        total_units = len(own_units)
+        if total_units >= _ARMY_HARDCAP:
+            return                                      # army big enough — latency guard
+
+        # Protect the next Base / Factory fund from being eaten by Infantry spam.
+        if turn < 25:
+            reserve = 0
+        elif n_bases < _base_target(turn):
+            reserve = BUILDING_STATS["Base"].gold_cost     # saving for next Base
+        else:
+            reserve = 150
+
         for b in complete_b:
             btype = b["type"]
             if btype == "Barracks":
-                ut, cost = "Infantry", UNIT_STATS["Infantry"].gold_cost
-                if gold >= cost:
-                    spot = _free_adj(grid, int(b["q"]), int(b["r"]), occupied)
-                    if spot:
-                        actions.append(ProduceUnitAction(
-                            building_id=b["id"], unit_type=ut,
-                            target=HexCoord(*spot),
-                        ))
-                        occupied.add(spot); gold -= cost
-
+                ut = self._barracks_unit(counts)
+                cost = UNIT_STATS[ut].gold_cost
+                if ut == "Infantry" and total_units >= _ARMY_SOFTCAP:
+                    continue
+                if gold - cost < reserve:
+                    continue
+                if self._queue(actions, grid, b, ut, occupied):
+                    gold -= cost
+                    counts[ut] = counts.get(ut, 0) + 1
+                    total_units += 1
             elif btype == "Factory":
-                # Alternate Artillery (range-3 splash) and Tank (mv 2)
-                ut   = "Artillery" if (turn % 4 < 2) else "Tank"
+                # Artillery (range-3 splash) until cap, then Tanks (200 HP wall).
+                ut = "Artillery" if counts.get("Artillery", 0) < _ARTY_CAP else "Tank"
                 cost = UNIT_STATS[ut].gold_cost
-                if gold >= cost:
-                    spot = _free_adj(grid, int(b["q"]), int(b["r"]), occupied)
-                    if spot:
-                        actions.append(ProduceUnitAction(
-                            building_id=b["id"], unit_type=ut,
-                            target=HexCoord(*spot),
-                        ))
-                        occupied.add(spot); gold -= cost
-
+                if gold - cost < (0 if ut == "Artillery" else reserve):
+                    continue
+                if self._queue(actions, grid, b, ut, occupied):
+                    gold -= cost
+                    counts[ut] = counts.get(ut, 0) + 1
+                    total_units += 1
             elif btype == "Airbase":
-                # Build 2 Bombers first (×4 damage vs buildings = 200/hit;
-                # 2 Bombers one-shot any Base).  Then Fighters (hp=250, mv=3,
-                # ar=2) which kite Infantry for free and are the best general unit.
-                ut   = "Bomber" if own_bomber_count < 2 else "Fighter"
+                # 3 Bombers first (2 one-shot a Base), then Fighters (hp250, ar2,
+                # mv3 — free-kite Infantry, intercept enemy air).
+                ut = "Bomber" if counts.get("Bomber", 0) < _BOMBER_TARGET else "Fighter"
                 cost = UNIT_STATS[ut].gold_cost
-                if gold >= cost:
-                    spot = _free_adj(grid, int(b["q"]), int(b["r"]), occupied)
-                    if spot:
-                        actions.append(ProduceUnitAction(
-                            building_id=b["id"], unit_type=ut,
-                            target=HexCoord(*spot),
-                        ))
-                        occupied.add(spot); gold -= cost
-                        if ut == "Bomber":
-                            own_bomber_count += 1
+                if gold - cost < reserve:
+                    continue
+                if self._queue(actions, grid, b, ut, occupied):
+                    gold -= cost
+                    counts[ut] = counts.get(ut, 0) + 1
+                    total_units += 1
 
-        # ══════════════════════════════════════════════════════════════════════
-        # 4. COMBAT
-        # ══════════════════════════════════════════════════════════════════════
-        base_threatened = (
-            own_base_coord is not None
-            and any(
-                grid.distance(own_base_coord, HexCoord(int(e["q"]), int(e["r"]))) <= _DEFEND_RADIUS
-                for e in hostile_all
-            )
-        )
+    @staticmethod
+    def _barracks_unit(counts: dict) -> str:
+        if counts.get("Scout", 0) < _SCOUT_TARGET:
+            return "Scout"
+        inf = counts.get("Infantry", 0)
+        if counts.get("Medic", 0) < inf // _MEDIC_PER_INF:
+            return "Medic"
+        return "Infantry"
 
+    @staticmethod
+    def _queue(actions, grid, building, unit_type, occupied) -> bool:
+        spot = _free_adj(grid, int(building["q"]), int(building["r"]), occupied)
+        if spot is None:
+            return False
+        actions.append(ProduceUnitAction(
+            building_id=building["id"], unit_type=unit_type, target=HexCoord(*spot)))
+        occupied.add(spot)
+        return True
+
+    # ── combat ──────────────────────────────────────────────────────────────────
+
+    def _command_units(self, actions, grid, turn, own_units, hostile_all,
+                       kill_ents, base_coords, snipe_base, terrain, occupied) -> None:
+        # Are any of our Bases threatened? (defensive trigger)
+        threatened_base = None
+        if base_coords and hostile_all:
+            for bc in base_coords:
+                if any(grid.distance(bc, HexCoord(int(e["q"]), int(e["r"]))) <= _DEFEND_RADIUS
+                       for e in hostile_all):
+                    threatened_base = bc
+                    break
+        aggressive = turn >= _AGGRO_TURN
+
+        # Shared damage budget — simultaneous resolution means overkill is wasted,
+        # so we spread fire to maximise kills this turn.
+        pending: dict[str, int] = {}
         used_dests: set[tuple[int, int]] = set()
 
-        for u in own_units:
+        # Artillery fires first (splash placement), then everyone else.
+        order = sorted(own_units, key=lambda u: 0 if u.get("type") == "Artillery" else 1)
+
+        for u in order:
             try:
                 here  = HexCoord(int(u["q"]), int(u["r"]))
-                ar    = int(u.get("attack_range",  0))
+                ar    = int(u.get("attack_range", 0))
                 mr    = int(u.get("movement_range", 0))
                 utype = u.get("type", "")
 
-                # ── attack ────────────────────────────────────────────────────
-                atk_tgt = _choose_attack_target(grid, here, ar, hostile_all, utype)
-                if atk_tgt:
+                # ── attack (no-overkill) ──────────────────────────────────────
+                tgt = _choose_attack_target(grid, here, ar, hostile_all, utype, pending, terrain)
+                attacked = False
+                if tgt:
                     actions.append(AttackAction(
                         unit_id=u["id"],
-                        target=HexCoord(int(atk_tgt["q"]), int(atk_tgt["r"])),
-                    ))
+                        target=HexCoord(int(tgt["q"]), int(tgt["r"]))))
+                    _commit_damage(grid, u, tgt, hostile_all, pending, terrain)
+                    attacked = True
 
                 if mr <= 0:
                     continue
 
-                # ── Artillery movement: flee or hold ──────────────────────────
+                # ── Artillery: hold at range / flee if crowded ────────────────
                 if utype == "Artillery":
-                    nearest_hostile_d = (
-                        min(grid.distance(here, HexCoord(int(e["q"]), int(e["r"])))
-                            for e in hostile_all)
-                        if hostile_all else 999
-                    )
-                    if nearest_hostile_d <= 2:
-                        # Enemy is dangerously close — retreat toward own Base
-                        dest = own_base_coord or HexCoord(grid.width // 2, grid.height // 2)
-                        if dest == here:
-                            continue
-                        # Fall through to path-building below
-                    elif atk_tgt:
-                        # Safe range, target in sight — hold position and keep firing
+                    nearest_d = min(
+                        (grid.distance(here, HexCoord(int(e["q"]), int(e["r"])))
+                         for e in hostile_all), default=999)
+                    if nearest_d <= 2:                       # too close — retreat
+                        dest = _nearest_coord(grid, here, base_coords) or \
+                               HexCoord(grid.width // 2, grid.height // 2)
+                    elif attacked:                           # safe + firing — hold
                         continue
-                    else:
-                        # No target in range — advance to find one
-                        dest = None   # computed below
-
-                    if utype == "Artillery" and dest is not None:
-                        path = _build_path(grid, here, dest, occupied, used_dests, terrain, mr)
-                        if path and len(path) > 1:
-                            actions.append(MoveAction(unit_id=u["id"], path=path))
-                            final = path[-1]
-                            used_dests.add((final.q, final.r))
-                        continue   # done with this Artillery unit
-
-                # ── movement destination (all non-Artillery, or Artillery with no dest) ──
-                if base_threatened and own_base_coord is not None:
-                    dist_to_base = grid.distance(here, own_base_coord)
-                    if dist_to_base > 3:
-                        dest = own_base_coord
-                    else:
-                        tgt  = _nearest_hostile(grid, here, hostile_all)
-                        dest = (
-                            HexCoord(int(tgt["q"]), int(tgt["r"]))
-                            if tgt else own_base_coord
-                        )
-                elif kill_ents:
-                    tgt  = _nearest_hostile(grid, here, kill_ents)
-                    dest = (
-                        HexCoord(int(tgt["q"]), int(tgt["r"]))
-                        if tgt else here
-                    )
-                elif hostile_all:
-                    tgt  = _nearest_hostile(grid, here, hostile_all)
-                    dest = (
-                        HexCoord(int(tgt["q"]), int(tgt["r"]))
-                        if tgt else here
-                    )
-                else:
-                    centre = HexCoord(grid.width // 2, grid.height // 2)
-                    dest   = centre if grid.distance(here, centre) > 2 else here
-
-                if dest == here:
+                    else:                                    # advance to find a target
+                        dest = self._advance_dest(grid, here, hostile_all, kill_ents,
+                                                  base_coords, threatened_base, aggressive)
+                    self._do_move(actions, grid, u, here, dest, occupied, used_dests, terrain, mr)
                     continue
 
-                path = _build_path(grid, here, dest, occupied, used_dests, terrain, mr)
-                if path and len(path) > 1:
-                    actions.append(MoveAction(unit_id=u["id"], path=path))
-                    final = path[-1]
-                    used_dests.add((final.q, final.r))
+                # ── Bomber: dive the weakest enemy Base (x4 → 2 one-shot it) ──
+                if utype == "Bomber" and snipe_base is not None:
+                    bc = HexCoord(int(snipe_base["q"]), int(snipe_base["r"]))
+                    if not attacked:  # not yet adjacent — approach
+                        self._do_move(actions, grid, u, here, bc, occupied, used_dests, terrain, mr)
+                    continue
+
+                # ── everyone else: posture-aware destination ──────────────────
+                dest = self._advance_dest(grid, here, hostile_all, kill_ents,
+                                          base_coords, threatened_base, aggressive)
+                if dest is None or dest == here:
+                    continue
+
+                # Shoot-and-scoot: Tanks/Fighters that fired retreat one tile to
+                # avoid the counter-attack (attack already resolves from `here`).
+                if attacked and utype in ("Tank", "Fighter"):
+                    safe = _safest_step(grid, here, hostile_all, occupied | used_dests, terrain)
+                    if safe is not None:
+                        actions.append(MoveAction(unit_id=u["id"], path=[here, safe]))
+                        used_dests.add((safe.q, safe.r))
+                        continue
+
+                self._do_move(actions, grid, u, here, dest, occupied, used_dests, terrain, mr)
 
             except Exception as exc:
-                print(f"[tau-pork] unit {u.get('id','?')} T{turn}: {exc}",
-                      file=sys.stderr)
+                print(f"[tau-pork] unit {u.get('id','?')} T{turn}: {exc}", file=sys.stderr)
 
-        return ActionPayload(player_id=pid, turn_number=turn, actions=actions)
+    def _advance_dest(self, grid, here, hostile_all, kill_ents, base_coords,
+                      threatened_base, aggressive) -> HexCoord | None:
+        """Pick a movement goal given current posture."""
+        # Defensive: a Base is under threat → fall back and intercept near it.
+        if threatened_base is not None:
+            if grid.distance(here, threatened_base) > 3:
+                return threatened_base
+            tgt = _nearest_hostile(grid, here, hostile_all)
+            return HexCoord(int(tgt["q"]), int(tgt["r"])) if tgt else threatened_base
+        # Aggressive (endgame): march on the weakest player's bases/units.
+        if aggressive and (kill_ents or hostile_all):
+            pool = kill_ents or hostile_all
+            tgt = _nearest_hostile(grid, here, pool)
+            return HexCoord(int(tgt["q"]), int(tgt["r"])) if tgt else None
+        # Turtle (early/mid): stay home near a Base unless an enemy is very close.
+        if hostile_all:
+            tgt = _nearest_hostile(grid, here, hostile_all)
+            if tgt:
+                td = grid.distance(here, HexCoord(int(tgt["q"]), int(tgt["r"])))
+                if td <= _DEFEND_RADIUS:
+                    return HexCoord(int(tgt["q"]), int(tgt["r"]))
+        # Otherwise rally to nearest Base (or hold).
+        return _nearest_coord(grid, here, base_coords)
+
+    @staticmethod
+    def _do_move(actions, grid, u, here, dest, occupied, used_dests, terrain, mr):
+        if dest is None or dest == here:
+            return
+        path = _build_path(grid, here, dest, occupied, used_dests, terrain, mr)
+        if path and len(path) > 1:
+            actions.append(MoveAction(unit_id=u["id"], path=path))
+            final = path[-1]
+            used_dests.add((final.q, final.r))
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Helpers
+# Module-level helpers
 # ══════════════════════════════════════════════════════════════════════════════
 
-def _build_queue(turn: int, nm: int, nb: int, nf: int, nab: int) -> list[str]:
-    """Priority-ordered list of buildings to attempt.
-    Caller iterates and builds the first it can afford."""
+def _base_target(turn: int) -> int:
+    if turn < 45:  return 2
+    if turn < 80:  return 3
+    if turn < 120: return 4
+    if turn < 170: return 5
+    return 6
+
+
+def _core_infra_queue(turn: int, nm: int, nb: int, nf: int, nab: int) -> list[str]:
+    """Foundational tech that unlocks production — built BEFORE base expansion."""
     q: list[str] = []
-
-    # ── foundations ───────────────────────────────────────────────────────────
-    if nm < 1:
-        q.append("Mine");  return q     # must have Mine before anything else
     if nb < 1:
-        q.append("Barracks")
+        q.append("Barracks")                        # unlock Infantry/Scout/Medic
     if nm < 2:
-        q.append("Mine")                # 2nd Mine for income ASAP
+        q.append("Mine")                            # bootstrap income
+    if nf < 1 and turn >= _FACTORY_TURN and nm >= 2:
+        q.append("Factory")                         # unlock Artillery/Tank
+    return q
 
-    # ── mid game ──────────────────────────────────────────────────────────────
-    if nf == 0 and turn >= _FACTORY_TURN:
-        q.append("Factory")             # highest priority when threshold hit
+
+def _extra_infra_queue(turn: int, nm: int, nb: int, nf: int, nab: int) -> list[str]:
+    """Surplus economy/tech — built AFTER base expansion with whatever's left."""
+    q: list[str] = []
+    if nf < 1 and nm >= 2:
+        q.append("Factory")                         # fallback if Factory still unbuilt
+    if nm < 4:
+        q.append("Mine")
+    if nb < 2 and turn >= 35:
+        q.append("Barracks")
+    if nf < 2 and turn >= _FACTORY2_TURN and nm >= 4:
+        q.append("Factory")
+    if nab < 1 and turn >= _AIRBASE_TURN and nf >= 1:
+        q.append("Airbase")
+    if nb < 3 and turn >= 100:
+        q.append("Barracks")
     if nm < _MINE_TARGET:
-        q.append("Mine")                # more economy while saving for Factory
-    if nb < 2:
-        q.append("Barracks")            # 2nd Barracks once income stable
-    if nf == 0:
-        q.append("Factory")             # Factory fallback if still unbuilt
-    if nm < _MINE_TARGET + 1:
         q.append("Mine")
-
-    # ── late game ─────────────────────────────────────────────────────────────
-    if nf < 2 and nm >= 3 and turn >= 70:
-        q.append("Factory")             # 2nd Factory for doubled production
-    if nab == 0 and turn >= _AIRBASE_TURN and nf >= 1:
-        q.append("Airbase")             # Fighters (hp=250 ar=2 mv=3) + Bombers (×4 buildings)
-    if nm < _MINE_TARGET + 2:
-        q.append("Mine")
-
     return q
 
 
@@ -403,153 +511,172 @@ def _terrain_cost(terrain: dict, coord: HexCoord) -> int:
     return 2 if terrain.get((coord.q, coord.r), "normal") == "difficult" else 1
 
 
-def _build_score(btype: str, terrain_name: str) -> int:
-    if btype == "Mine":
-        if terrain_name == "rich_resource": return 100
-        if terrain_name == "difficult":     return -5
-        if terrain_name == "elevated":      return -3
+def _build_score(btype: str, tname: str) -> int:
+    if btype in ("Mine", "Base"):
+        if tname == "rich_resource": return 100   # 50g/turn flat
+        if tname == "elevated":      return 5     # vision/defense
+        if tname == "difficult":     return -5
     else:
-        if terrain_name == "rich_resource": return -20   # don't waste rich on non-Mine
-        if terrain_name == "difficult":     return -5
+        if tname == "rich_resource": return -20   # don't waste a rich tile
+        if tname == "difficult":     return -5
     return 0
 
 
-def _best_build_spot(
-    grid: HexGrid,
-    btype: str,
-    complete_bldgs: list[dict],
-    terrain: dict,
-    occupied: set,
-) -> tuple[int, int] | None:
-    candidates: list[tuple[int, tuple[int, int]]] = []
+def _best_build_spot(grid, btype, complete_bldgs, terrain, occupied):
+    """Best empty tile adjacent to a COMPLETE own building for `btype`."""
+    best, best_s = None, -10**9
     for b in complete_bldgs:
         for nb in grid.neighbors(HexCoord(int(b["q"]), int(b["r"]))):
-            if (nb.q, nb.r) in occupied:
+            key = (nb.q, nb.r)
+            if key in occupied:
                 continue
-            t = terrain.get((nb.q, nb.r), "normal")
-            candidates.append((_build_score(btype, t), (nb.q, nb.r)))
-    return max(candidates, key=lambda x: x[0])[1] if candidates else None
+            s = _build_score(btype, terrain.get(key, "normal"))
+            if s > best_s:
+                best_s, best = s, key
+    return best
 
 
-def _best_base_expansion(
-    grid: HexGrid,
-    own_base: HexCoord | None,
-    terrain: dict,
-    occupied: set,
-) -> tuple[int, int] | None:
-    candidates: list[tuple[int, tuple[int, int]]] = []
+def _best_base_spot(grid, base_coords, terrain, occupied):
+    """Best visible tile to found a new Base: prefer rich, spread >=4 from every
+    existing Base (a Base can be built on ANY visible empty tile, not just adjacent
+    to a building)."""
+    best, best_s = None, -10**9
     for coord, tname in terrain.items():
         if coord in occupied:
             continue
-        score = 0
-        if tname == "rich_resource": score += 50
-        if tname == "elevated":      score += 10
-        if tname == "difficult":     score -= 5
-        if own_base:
-            score += min(grid.distance(own_base, HexCoord(*coord)), 10)
-        candidates.append((score, coord))
-    return max(candidates, key=lambda x: x[0])[1] if candidates else None
+        sep = min((grid.distance(HexCoord(*coord), bc) for bc in base_coords), default=99)
+        if sep < 3:
+            continue                                   # too close to an existing Base
+        s = 0
+        if tname == "rich_resource": s += 60
+        elif tname == "elevated":    s += 12
+        elif tname == "difficult":   s -= 8
+        s += min(sep, 8)                                # spread coverage
+        if s > best_s:
+            best_s, best = s, coord
+    return best
 
 
-def _choose_attack_target(
-    grid: HexGrid,
-    here: HexCoord,
-    attack_range: int,
-    enemies: list[dict],
-    utype: str,
-) -> dict | None:
-    """Select the best attack target.
+def _eff_damage(u: dict, target: dict, terrain: dict) -> int:
+    p = int(u.get("attack_power", 0))
+    if terrain.get((int(u["q"]), int(u["r"])), "normal") == "elevated":
+        p = int(p * _ELEV_MULT)
+    if u.get("type") == "Bomber" and target.get("type") in _BUILD_TYPES:
+        p = int(p * _BOMBER_BLD_MULT)
+    return p
 
-    Priority:
-      1. Enemy Artillery (only 50 HP — eliminate the splash threat fast).
-      2. Lowest-HP target in range (finish off weakest).
 
-    For Artillery attackers: maximise splash value (fire at tile where most
-    enemies are clustered within the radius-1 splash zone).
-    """
-    if attack_range <= 0 or not enemies:
+def _commit_damage(grid, u, tgt, enemies, pending, terrain) -> None:
+    """Record this attacker's effective damage so later units don't overkill."""
+    dmg = _eff_damage(u, tgt, terrain)
+    tid = tgt.get("id", "")
+    pending[tid] = pending.get(tid, 0) + dmg
+    if u.get("type") == "Artillery":
+        tc = HexCoord(int(tgt["q"]), int(tgt["r"]))
+        splash = int(int(u.get("attack_power", 60)) * _SPLASH_RATIO)
+        for e in enemies:
+            if e is tgt:
+                continue
+            if grid.distance(tc, HexCoord(int(e["q"]), int(e["r"]))) == 1:
+                eid = e.get("id", "")
+                pending[eid] = pending.get(eid, 0) + splash
+
+
+def _choose_attack_target(grid, here, ar, enemies, utype, pending, terrain):
+    """Pick the best in-range target, skipping ones already lethally committed."""
+    if ar <= 0 or not enemies:
         return None
-
-    in_range = [
-        e for e in enemies
-        if 0 < grid.distance(here, HexCoord(int(e["q"]), int(e["r"]))) <= attack_range
-    ]
+    in_range = []
+    for e in enemies:
+        d = grid.distance(here, HexCoord(int(e["q"]), int(e["r"])))
+        if 0 < d <= ar:
+            remaining = int(e.get("hp", 100)) - pending.get(e.get("id", ""), 0)
+            if remaining > 0:
+                in_range.append((e, remaining))
     if not in_range:
         return None
 
     if utype == "Artillery":
-        # Splash targeting: maximise total expected damage, with kill bonuses.
-        # Kills remove threats permanently — worth more than partial damage.
-        ARTILLERY_DMG  = 60
-        SPLASH_DMG     = 30   # 50 % of 60
-        def splash_score(e: dict) -> int:
-            ec  = HexCoord(int(e["q"]), int(e["r"]))
-            hp  = int(e.get("hp", 100))
-            sc  = hp
-            if hp <= ARTILLERY_DMG:
-                sc += 300   # guaranteed kill — high bonus
-            for other in enemies:
-                if other is e:
+        ART = 60
+        def sscore(item):
+            e, rem = item
+            ec = HexCoord(int(e["q"]), int(e["r"]))
+            sc = rem
+            if rem <= ART:
+                sc += 300                               # guaranteed primary kill
+            for o, _ in in_range:
+                if o is e:
                     continue
-                oc = HexCoord(int(other["q"]), int(other["r"]))
-                if grid.distance(ec, oc) == 1:
-                    ohp = int(other.get("hp", 100))
-                    sc += ohp // 2
-                    if ohp <= SPLASH_DMG:
-                        sc += 150   # splash kill bonus
+                if grid.distance(ec, HexCoord(int(o["q"]), int(o["r"]))) == 1:
+                    orem = int(o.get("hp", 100)) - pending.get(o.get("id", ""), 0)
+                    sc += max(orem, 0) // 2
+                    if 0 < orem <= 30:
+                        sc += 150                       # splash kill bonus
             return sc
-        return max(in_range, key=splash_score)
+        return max(in_range, key=sscore)[0]
 
-    # All other units: enemy Artillery first (fragile + threatening), then lowest HP
-    artilleries = [e for e in in_range if e.get("type") == "Artillery"]
-    if artilleries:
-        return min(artilleries, key=lambda e: e.get("hp", 50))
-    return min(in_range, key=lambda e: e.get("hp", 99999))
+    # Bombers love buildings (x4). Then enemy Artillery (50hp threat). Then weakest.
+    if utype == "Bomber":
+        blds = [it for it in in_range if it[0].get("type") in _BUILD_TYPES]
+        if blds:
+            return min(blds, key=lambda it: it[1])[0]
+    arts = [it for it in in_range if it[0].get("type") == "Artillery"]
+    if arts:
+        return min(arts, key=lambda it: it[1])[0]
+    return min(in_range, key=lambda it: it[1])[0]
 
 
-def _nearest_hostile(grid: HexGrid, here: HexCoord, enemies: list[dict]) -> dict | None:
-    """Nearest hostile to `here`, strongly biased to prefer enemy Bases."""
+def _nearest_hostile(grid, here, enemies):
+    """Nearest hostile, biased to prefer enemy Bases (kill = elimination)."""
     if not enemies:
         return None
-    def score(e: dict) -> float:
+    def score(e):
         d = grid.distance(here, HexCoord(int(e["q"]), int(e["r"])))
         return d - (5 if e.get("type") == "Base" else 0)
     return min(enemies, key=score)
 
 
-def _best_step(
-    grid: HexGrid, current: HexCoord, target: HexCoord, blocked: set, terrain: dict,
-) -> HexCoord | None:
-    best: HexCoord | None = None
-    best_score = float("inf")
+def _nearest_coord(grid, here, coords):
+    if not coords:
+        return None
+    return min(coords, key=lambda c: grid.distance(here, c))
+
+
+def _safest_step(grid, here, enemies, blocked, terrain):
+    """One step to the lowest-threat adjacent tile (for shoot-and-scoot)."""
+    best, best_threat = None, 10**9
+    for nb in grid.neighbors(here):
+        if (nb.q, nb.r) in blocked:
+            continue
+        threat = sum(
+            1 for e in enemies
+            if grid.distance(nb, HexCoord(int(e["q"]), int(e["r"]))) <= 2)
+        if threat < best_threat:
+            best_threat, best = threat, nb
+    return best
+
+
+def _best_step(grid, current, target, blocked, terrain):
+    best, best_s = None, float("inf")
     cur_d = grid.distance(current, target)
     for nb in grid.neighbors(current):
         if (nb.q, nb.r) in blocked:
             continue
         d  = grid.distance(nb, target)
         tc = _terrain_cost(terrain, nb)
-        score = (d * 10 + tc) if d < cur_d else (1000 + d * 10 + tc)
-        if score < best_score:
-            best_score = score
-            best = nb
+        s  = (d * 10 + tc) if d < cur_d else (1000 + d * 10 + tc)
+        if s < best_s:
+            best_s, best = s, nb
     return best
 
 
-def _build_path(
-    grid: HexGrid,
-    here: HexCoord,
-    target: HexCoord,
-    occupied: set,
-    used_dests: set,
-    terrain: dict,
-    movement_range: int,
-) -> list[HexCoord] | None:
-    path    = [here]
+def _build_path(grid, here, target, occupied, used_dests, terrain, mr):
+    """Greedy bounded path (O(mr*6) — fast enough for a big army within 10s)."""
+    path = [here]
     current = here
     blocked = set(occupied) | set(used_dests)
     blocked.add((here.q, here.r))
-    remaining = movement_range
-
+    remaining = mr
     while remaining > 0:
         step = _best_step(grid, current, target, blocked, terrain)
         if step is None:
@@ -559,7 +686,6 @@ def _build_path(
             break
         path.append(step)
         blocked.add((step.q, step.r))
-        current   = step
+        current = step
         remaining -= cost
-
     return path if len(path) > 1 else None
