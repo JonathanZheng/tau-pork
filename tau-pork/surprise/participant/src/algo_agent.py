@@ -1,0 +1,441 @@
+"""
+tau-pork algo agent — TIL-26 Surprise
+Deterministic, no API key required.
+
+Strategy summary:
+  ECONOMY  : Mine-first build order; prefer rich tiles; 2-3 Mines → Barracks → Factory.
+  UNITS    : Infantry spam → Tank upgrade once Factory is up.
+  COMBAT   : Each unit submits BOTH AttackAction AND MoveAction every turn
+             (attack resolves before move → full efficiency).
+             Focus fire: all units target the lowest-HP hostile closest to our Base.
+  DIPLOMACY: Accept all incoming peace proposals; propose peace to met players
+             (reduces early attrition; all treaties void at turn 200 anyway).
+"""
+
+from __future__ import annotations
+
+from agent_base import PlayerAgent
+from engine.actions import (
+    ActionPayload,
+    AttackAction,
+    ConstructBuildingAction,
+    MoveAction,
+    ProduceUnitAction,
+    ProposeTreatyAction,
+    RespondTreatyAction,
+)
+from engine.constants import BUILDING_STATS, UNIT_STATS
+from engine.hex_grid import HexCoord, HexGrid
+
+# ── tunables ──────────────────────────────────────────────────────────────────
+_MINES_BEFORE_BARRACKS = 1   # build this many Mines before first Barracks
+_MINE_TARGET = 3             # max Mines to build
+_FACTORY_TURN = 40           # earliest turn to start saving for / building Factory
+_SECOND_BASE_GOLD = 1200     # build a 2nd Base when we have this much gold
+_SECOND_BASE_TURN = 80       # don't try until this turn
+_PEACE_UNTIL = 170           # stop proposing peace after this turn (cutoff is 200)
+_DEFEND_RADIUS = 4           # keep at least 1 unit if enemies are within this range
+
+
+class AlgoAgent(PlayerAgent):
+    async def decide(self, obs: dict) -> ActionPayload:
+        pid = obs["player_id"]
+        turn = obs.get("turn_number", 0)
+        gold = obs.get("resources", {}).get("gold", 0)
+        grid = HexGrid(obs.get("map_width", 35), obs.get("map_height", 30))
+
+        # ── parse visible tiles ───────────────────────────────────────────────
+        own_units: list[dict] = []
+        own_buildings: list[dict] = []
+        enemy_units: list[dict] = []
+        enemy_buildings: list[dict] = []
+        terrain: dict[tuple[int, int], str] = {}   # (q,r) → terrain name
+        occupied: set[tuple[int, int]] = set()     # all tiles with any entity
+
+        for tile in obs.get("visible_tiles", []):
+            tq, tr = tile["q"], tile["r"]
+            terrain[(tq, tr)] = tile.get("terrain", "normal")
+            for e in tile.get("entities", []):
+                eq, er = e["q"], e["r"]
+                occupied.add((eq, er))
+                is_own = e.get("owner_id") == pid
+                is_bldg = e.get("type") in BUILDING_STATS
+                if is_own:
+                    (own_buildings if is_bldg else own_units).append(e)
+                else:
+                    (enemy_buildings if is_bldg else enemy_units).append(e)
+
+        # ── diplomacy state ───────────────────────────────────────────────────
+        peace_set: set[str] = {
+            t["partner_id"]
+            for t in obs.get("treaties", [])
+            if t.get("treaty_type") == "peace"
+        }
+        # only attack players not at peace with us
+        hostile_units    = [e for e in enemy_units    if e.get("owner_id") not in peace_set]
+        hostile_buildings= [e for e in enemy_buildings if e.get("owner_id") not in peace_set]
+        hostile_all      = hostile_units + hostile_buildings
+
+        # own Base — needed for threat assessment; pick complete one first
+        own_base = next(
+            (b for b in own_buildings if b["type"] == "Base" and b.get("is_complete", True)),
+            next((b for b in own_buildings if b["type"] == "Base"), None),
+        )
+        own_base_coord = HexCoord(own_base["q"], own_base["r"]) if own_base else None
+
+        # building inventory
+        mines        = [b for b in own_buildings if b["type"] == "Mine"]
+        barracks_l   = [b for b in own_buildings if b["type"] == "Barracks"]
+        factory_l    = [b for b in own_buildings if b["type"] == "Factory"]
+        complete_b   = [b for b in own_buildings if b.get("is_complete", True)]
+
+        actions: list = []
+
+        # ══════════════════════════════════════════════════════════════════════
+        # 1. DIPLOMACY
+        # ══════════════════════════════════════════════════════════════════════
+        # Accept all incoming peace proposals.
+        for prop in obs.get("incoming_treaty_proposals", []):
+            if prop.get("treaty_type") == "peace":
+                actions.append(RespondTreatyAction(
+                    proposing_player_id=prop["proposer_id"],
+                    treaty_type="peace",
+                    accept=True,
+                ))
+
+        # Proactively propose peace to met players we haven't allied yet.
+        if turn < _PEACE_UNTIL:
+            have_treaty = {t["partner_id"] for t in obs.get("treaties", [])}
+            for kp in obs.get("known_players", []):
+                if kp != pid and kp not in have_treaty:
+                    actions.append(ProposeTreatyAction(
+                        target_player_id=kp,
+                        treaty_type="peace",
+                    ))
+
+        # ══════════════════════════════════════════════════════════════════════
+        # 2. UNIT PRODUCTION (from complete production buildings)
+        # ══════════════════════════════════════════════════════════════════════
+        for b in complete_b:
+            btype = b["type"]
+            if btype == "Barracks":
+                ut, cost = "Infantry", UNIT_STATS["Infantry"].gold_cost
+                if gold >= cost:
+                    spot = _free_adj(grid, b["q"], b["r"], occupied)
+                    if spot:
+                        actions.append(ProduceUnitAction(
+                            building_id=b["id"], unit_type=ut,
+                            target=HexCoord(*spot),
+                        ))
+                        occupied.add(spot)
+                        gold -= cost
+            elif btype == "Factory":
+                ut, cost = "Tank", UNIT_STATS["Tank"].gold_cost
+                if gold >= cost:
+                    spot = _free_adj(grid, b["q"], b["r"], occupied)
+                    if spot:
+                        actions.append(ProduceUnitAction(
+                            building_id=b["id"], unit_type=ut,
+                            target=HexCoord(*spot),
+                        ))
+                        occupied.add(spot)
+                        gold -= cost
+
+        # ══════════════════════════════════════════════════════════════════════
+        # 3. CONSTRUCTION (build the next building in priority order)
+        # ══════════════════════════════════════════════════════════════════════
+        want = _next_build(turn, len(mines), len(barracks_l), len(factory_l), gold)
+        if want:
+            cost = BUILDING_STATS[want].gold_cost
+            if gold >= cost:
+                spot = _best_build_spot(grid, want, complete_b, terrain, occupied)
+                if spot:
+                    actions.append(ConstructBuildingAction(
+                        building_type=want, coord=HexCoord(*spot),
+                    ))
+                    occupied.add(spot)
+                    gold -= cost
+
+        # Opportunistic: build a 2nd Base once we're rich and stable.
+        if (turn >= _SECOND_BASE_TURN and gold >= _SECOND_BASE_GOLD
+                and sum(1 for b in own_buildings if b["type"] == "Base") < 2):
+            want2 = "Base"
+            cost2 = BUILDING_STATS["Base"].gold_cost
+            if gold >= cost2:
+                spot2 = _best_base_expansion(grid, own_base_coord, terrain, occupied)
+                if spot2:
+                    actions.append(ConstructBuildingAction(
+                        building_type=want2, coord=HexCoord(*spot2),
+                    ))
+                    occupied.add(spot2)
+                    gold -= cost2
+
+        # ══════════════════════════════════════════════════════════════════════
+        # 4. COMBAT: attack + move for each own unit
+        # ══════════════════════════════════════════════════════════════════════
+        # Primary move target: nearest hostile enemy to own Base that's lowest HP.
+        move_tgt = _primary_move_target(grid, own_base_coord, hostile_units, hostile_buildings)
+
+        # Check if our Base is threatened (enemy within defend radius).
+        base_threatened = (
+            own_base_coord is not None
+            and any(
+                grid.distance(own_base_coord, HexCoord(e["q"], e["r"])) <= _DEFEND_RADIUS
+                for e in hostile_all
+            )
+        )
+
+        used_dests: set[tuple[int, int]] = set()
+
+        for u in own_units:
+            here = HexCoord(u["q"], u["r"])
+            ar = int(u.get("attack_range", 0))
+            mr = int(u.get("movement_range", 0))
+
+            # ── attack: best hostile in range (lowest HP) ─────────────────────
+            atk_tgt = _best_in_range(grid, here, ar, hostile_all)
+            if atk_tgt:
+                actions.append(AttackAction(
+                    unit_id=u["id"],
+                    target=HexCoord(atk_tgt["q"], atk_tgt["r"]),
+                ))
+
+            # ── move: toward primary target or defend base ────────────────────
+            if mr <= 0:
+                continue
+
+            if base_threatened and own_base_coord is not None:
+                # Some units should defend; others can still advance.
+                # Simple heuristic: if this unit is farther from base than average,
+                # pull it back; otherwise keep advancing.
+                dist_to_base = grid.distance(here, own_base_coord)
+                if dist_to_base > 3:
+                    dest = own_base_coord
+                else:
+                    dest = HexCoord(move_tgt["q"], move_tgt["r"]) if move_tgt else own_base_coord
+            elif move_tgt is not None:
+                dest = HexCoord(move_tgt["q"], move_tgt["r"])
+            else:
+                # No hostiles visible: explore toward map center.
+                center = HexCoord(grid.width // 2, grid.height // 2)
+                dest = center if grid.distance(here, center) > 2 else here
+
+            if dest == here:
+                continue
+
+            path = _build_path(grid, here, dest, occupied, used_dests, terrain, mr)
+            if path and len(path) > 1:
+                actions.append(MoveAction(unit_id=u["id"], path=path))
+                final = path[-1]
+                used_dests.add((final.q, final.r))
+
+        return ActionPayload(player_id=pid, turn_number=turn, actions=actions)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Module-level helpers
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _free_adj(grid: HexGrid, q: int, r: int, occupied: set) -> tuple[int, int] | None:
+    """First free tile adjacent to (q, r), or None."""
+    for nb in grid.neighbors(HexCoord(q, r)):
+        if (nb.q, nb.r) not in occupied:
+            return (nb.q, nb.r)
+    return None
+
+
+def _terrain_cost(terrain: dict, coord: HexCoord) -> int:
+    t = terrain.get((coord.q, coord.r), "normal")
+    return 2 if t == "difficult" else 1
+
+
+def _next_build(turn: int, nm: int, nb: int, nf: int, gold: int) -> str | None:
+    """Return the building type to build next (or None)."""
+    # Phase 1: early economy
+    if nm < _MINES_BEFORE_BARRACKS:
+        return "Mine"
+    if nb < 1:
+        return "Barracks"
+    if nm < 2:
+        return "Mine"
+    # Phase 2: mid game
+    if nf < 1 and turn >= _FACTORY_TURN:
+        return "Factory"
+    if nm < _MINE_TARGET and nf == 0:
+        return "Mine"   # more Mines while saving for Factory
+    # Phase 3: expand factory after first one
+    if nf < 1 and turn >= 30 and gold >= BUILDING_STATS["Factory"].gold_cost:
+        return "Factory"
+    if nm < _MINE_TARGET:
+        return "Mine"
+    return None
+
+
+def _build_score(btype: str, terrain_name: str) -> int:
+    """Tile desirability for placing `btype`."""
+    if btype == "Mine":
+        if terrain_name == "rich_resource": return 100
+        if terrain_name == "difficult":     return -5
+        if terrain_name == "elevated":      return -3
+    else:
+        if terrain_name == "rich_resource": return -20  # don't waste rich tile on non-Mine
+        if terrain_name == "difficult":     return -5
+    return 0
+
+
+def _best_build_spot(
+    grid: HexGrid,
+    btype: str,
+    complete_bldgs: list[dict],
+    terrain: dict,
+    occupied: set,
+) -> tuple[int, int] | None:
+    """Best tile adjacent to a complete own building to place `btype`."""
+    candidates: list[tuple[int, tuple[int, int]]] = []
+    for b in complete_bldgs:
+        for nb in grid.neighbors(HexCoord(b["q"], b["r"])):
+            if (nb.q, nb.r) in occupied:
+                continue
+            t = terrain.get((nb.q, nb.r), "normal")
+            candidates.append((_build_score(btype, t), (nb.q, nb.r)))
+    if not candidates:
+        return None
+    return max(candidates, key=lambda x: x[0])[1]
+
+
+def _best_base_expansion(
+    grid: HexGrid,
+    own_base: HexCoord | None,
+    terrain: dict,
+    occupied: set,
+) -> tuple[int, int] | None:
+    """Find a visible unoccupied tile to expand a new Base, preferring rich tiles
+    and distance from existing Base (to spread coverage)."""
+    candidates: list[tuple[int, tuple[int, int]]] = []
+    for coord, tname in terrain.items():
+        if coord in occupied:
+            continue
+        score = 0
+        if tname == "rich_resource": score += 50
+        if tname == "elevated":      score += 10  # good vision
+        if tname == "difficult":     score -= 5
+        if own_base:
+            d = grid.distance(own_base, HexCoord(*coord))
+            score += min(d, 10)  # spread out, but not too far
+        candidates.append((score, coord))
+    if not candidates:
+        return None
+    return max(candidates, key=lambda x: x[0])[1]
+
+
+def _primary_move_target(
+    grid: HexGrid,
+    base_coord: HexCoord | None,
+    hostile_units: list[dict],
+    hostile_buildings: list[dict],
+) -> dict | None:
+    """Best entity for all units to march toward.
+    Priority: hostile UNITS near our Base (active threat) > enemy Bases (eliminate players)
+    > other enemy buildings."""
+    if not hostile_units and not hostile_buildings:
+        return None
+
+    candidates: list[tuple[float, dict]] = []
+
+    for e in hostile_units:
+        ec = HexCoord(e["q"], e["r"])
+        d = grid.distance(base_coord, ec) if base_coord else 0
+        hp = e.get("hp", 1000)
+        # threat = nearby + low HP
+        score = d * 3.0 + hp * 0.01
+        candidates.append((score, e))
+
+    for e in hostile_buildings:
+        ec = HexCoord(e["q"], e["r"])
+        d = grid.distance(base_coord, ec) if base_coord else 0
+        hp = e.get("hp", 1000)
+        is_base = e.get("type") == "Base"
+        # enemy Base is a high-value target (killing it eliminates a player)
+        bonus = -500 if is_base else 0
+        score = d * 3.0 + hp * 0.01 + bonus
+        candidates.append((score, e))
+
+    if not candidates:
+        return None
+    return min(candidates, key=lambda x: x[0])[1]
+
+
+def _best_in_range(
+    grid: HexGrid,
+    here: HexCoord,
+    attack_range: int,
+    enemies: list[dict],
+) -> dict | None:
+    """Lowest-HP hostile within attack_range of `here`."""
+    if attack_range <= 0:
+        return None
+    in_range = [
+        e for e in enemies
+        if 0 < grid.distance(here, HexCoord(e["q"], e["r"])) <= attack_range
+    ]
+    return min(in_range, key=lambda e: e.get("hp", 99999)) if in_range else None
+
+
+def _best_step(
+    grid: HexGrid,
+    current: HexCoord,
+    target: HexCoord,
+    blocked: set,
+    terrain: dict,
+) -> HexCoord | None:
+    """Best single neighbor step toward target, avoiding blocked tiles."""
+    best: HexCoord | None = None
+    best_score = float("inf")
+    cur_d = grid.distance(current, target)
+    for nb in grid.neighbors(current):
+        if (nb.q, nb.r) in blocked:
+            continue
+        d = grid.distance(nb, target)
+        tc = _terrain_cost(terrain, nb)
+        # prefer tiles that make progress; among equal distances prefer cheaper terrain
+        if d < cur_d:
+            score = d * 10 + tc
+        else:
+            score = 1000 + d * 10 + tc  # no progress, only pick as last resort
+        if score < best_score:
+            best_score = score
+            best = nb
+    return best
+
+
+def _build_path(
+    grid: HexGrid,
+    here: HexCoord,
+    target: HexCoord,
+    occupied: set,
+    used_dests: set,
+    terrain: dict,
+    movement_range: int,
+) -> list[HexCoord] | None:
+    """Build a greedy path of up to `movement_range` movement points toward target.
+    Avoids occupied tiles and tiles already claimed by other units this turn.
+    Returns the full path [here, step1, ...] or None if no progress possible."""
+    path = [here]
+    current = here
+    blocked = set(occupied) | set(used_dests)
+    blocked.add((here.q, here.r))
+    remaining = movement_range
+
+    while remaining > 0:
+        step = _best_step(grid, current, target, blocked, terrain)
+        if step is None:
+            break
+        cost = _terrain_cost(terrain, step)
+        if cost > remaining:
+            break
+        path.append(step)
+        blocked.add((step.q, step.r))
+        current = step
+        remaining -= cost
+
+    return path if len(path) > 1 else None
